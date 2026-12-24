@@ -1,7 +1,4 @@
-# Claude bleibt lokal
-claude.exe
-.claude/
-CLAUDE.local.md
+
 
 # Toolchain und Build-Ausgaben
 /sources/build/
