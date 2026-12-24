@@ -1,8 +1,0 @@
-PTVST - Änderungen, die noch zu machen sind
-===========================================
-
-Für morgen (23.12.2026):
-
-- Die Steplänge einstellbar machen, die automatisch bei jeder Noteneingabe
-  zurückgelegt wird (wie viele Steps der Cursor nach jeder eingegebenen
-  Note weiterspringt).
