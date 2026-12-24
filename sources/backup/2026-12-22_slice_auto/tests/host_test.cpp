@@ -1,0 +1,2663 @@
+// host_test.cpp - loads PTVST.vst3 like a DAW and checks it, in groups
+//
+//   host_test.exe <path to PTVST.vst3 binary> <output folder> [group,group,...]
+//
+// Groups: factory, process, state, editor, files, project, menu, screens, link, hardware, lifetime. Screenshots of the editor are
+// written as BMP into the output folder (test_windows.ps1 converts them to PNG).
+// Prints one line per group and at the end "N checks, all ok" or the failures.
+#include "../src/audio_engine.h"
+#include "../src/sample_edit.h"
+#include "../src/ce_format.h"
+#include "../src/model.h"
+#include "../src/project_io.h"
+#include "../src/screens.h"
+#include "../src/tracker_link.h"
+#include "../src/editor_tools.h"
+#include "../standalone/asio_host.h"
+#include "../third_party/vst3/vst3_c_api.h"
+
+#include <windows.h>
+#include <shellapi.h>
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#define CALL SMTG_STDMETHODCALLTYPE
+typedef Steinberg_tresult tres;
+static const tres OK = Steinberg_kResultOk;
+
+// must match src/testhook.h
+#include "../src/testhook.h"
+
+static int g_checks, g_fail, g_group_fail;
+static std::string g_out;
+#define CHECK(cond, ...)                                                   \
+    do {                                                                   \
+        g_checks++;                                                        \
+        if (!(cond)) {                                                     \
+            g_fail++;                                                      \
+            g_group_fail++;                                                \
+            printf("  FAIL %s:%d: ", __FILE__, __LINE__);                  \
+            printf(__VA_ARGS__);                                           \
+            printf("\n");                                                  \
+        }                                                                  \
+    } while (0)
+
+static bool iid_eq(const void *a, const void *b) { return !memcmp(a, b, 16); }
+
+// ---------------- host application ----------------
+static tres CALL h_qi(void *t, const Steinberg_TUID iid, void **o)
+{
+    if (iid_eq(iid, Steinberg_FUnknown_iid) || iid_eq(iid, Steinberg_Vst_IHostApplication_iid)) {
+        *o = t;
+        return OK;
+    }
+    *o = nullptr;
+    return Steinberg_kNoInterface;
+}
+static Steinberg_uint32 CALL h_ref(void *) { return 1; }
+static tres CALL h_name(void *, Steinberg_Vst_String128 n)
+{
+    const char *s = "PTVST Test Host";
+    int i = 0;
+    for (; s[i]; i++) n[i] = (Steinberg_Vst_TChar)s[i];
+    n[i] = 0;
+    return OK;
+}
+static tres CALL h_create(void *, Steinberg_TUID, Steinberg_TUID, void **o)
+{
+    *o = nullptr;
+    return Steinberg_kResultFalse;
+}
+static Steinberg_Vst_IHostApplicationVtbl g_host_vt = {h_qi, h_ref, h_ref, h_name, h_create};
+static Steinberg_Vst_IHostApplication g_host = {&g_host_vt};
+
+// ---------------- memory stream ----------------
+struct Stream {
+    Steinberg_IBStreamVtbl *vt;
+    std::vector<uint8_t> d;
+    size_t pos = 0;
+};
+static tres CALL s_qi(void *t, const Steinberg_TUID iid, void **o)
+{
+    if (iid_eq(iid, Steinberg_FUnknown_iid) || iid_eq(iid, Steinberg_IBStream_iid)) {
+        *o = t;
+        return OK;
+    }
+    *o = nullptr;
+    return Steinberg_kNoInterface;
+}
+static tres CALL s_read(void *t, void *buf, Steinberg_int32 n, Steinberg_int32 *got)
+{
+    Stream *s = (Stream *)t;
+    size_t k = s->d.size() - s->pos;
+    if ((size_t)n < k) k = (size_t)n;
+    memcpy(buf, s->d.data() + s->pos, k);
+    s->pos += k;
+    if (got) *got = (Steinberg_int32)k;
+    return OK;
+}
+static tres CALL s_write(void *t, void *buf, Steinberg_int32 n, Steinberg_int32 *put)
+{
+    Stream *s = (Stream *)t;
+    if (s->pos + (size_t)n > s->d.size()) s->d.resize(s->pos + (size_t)n);
+    memcpy(s->d.data() + s->pos, buf, (size_t)n);
+    s->pos += (size_t)n;
+    if (put) *put = n;
+    return OK;
+}
+static tres CALL s_seek(void *t, Steinberg_int64 p, Steinberg_int32 mode, Steinberg_int64 *res)
+{
+    Stream *s = (Stream *)t;
+    Steinberg_int64 base = mode == 1 ? (Steinberg_int64)s->pos : mode == 2 ? (Steinberg_int64)s->d.size() : 0;
+    s->pos = (size_t)(base + p);
+    if (res) *res = (Steinberg_int64)s->pos;
+    return OK;
+}
+static tres CALL s_tell(void *t, Steinberg_int64 *p)
+{
+    *p = (Steinberg_int64)((Stream *)t)->pos;
+    return OK;
+}
+static Steinberg_IBStreamVtbl g_stream_vt = {s_qi, h_ref, h_ref, s_read, s_write, s_seek, s_tell};
+static Stream make_stream(const std::vector<uint8_t> &d = {})
+{
+    Stream s;
+    s.vt = &g_stream_vt;
+    s.d = d;
+    return s;
+}
+#define IBS(s) ((Steinberg_IBStream *)&(s))
+
+// ---------------- plugin access ----------------
+static HMODULE g_lib;
+static Steinberg_IPluginFactory *g_fac;
+static PtvstTestInfo *(*g_info)();
+
+struct Inst {
+    Steinberg_Vst_IComponent *comp = nullptr;
+    Steinberg_Vst_IAudioProcessor *proc = nullptr;
+    Steinberg_Vst_IEditController *ctrl = nullptr;
+};
+
+static Steinberg_TUID g_cid;
+
+static Inst open_inst()
+{
+    Inst in;
+    void *o = nullptr;
+    if (g_fac->lpVtbl->createInstance(g_fac, (Steinberg_FIDString)g_cid, (Steinberg_FIDString)Steinberg_Vst_IComponent_iid, &o) != OK) return in;
+    in.comp = (Steinberg_Vst_IComponent *)o;
+    in.comp->lpVtbl->initialize(in.comp, (Steinberg_FUnknown *)&g_host);
+    o = nullptr;
+    if (in.comp->lpVtbl->queryInterface(in.comp, Steinberg_Vst_IAudioProcessor_iid, &o) == OK) in.proc = (Steinberg_Vst_IAudioProcessor *)o;
+    o = nullptr;
+    if (in.comp->lpVtbl->queryInterface(in.comp, Steinberg_Vst_IEditController_iid, &o) == OK) in.ctrl = (Steinberg_Vst_IEditController *)o;
+    return in;
+}
+static void close_inst(Inst &in)
+{
+    if (in.ctrl) in.ctrl->lpVtbl->release(in.ctrl);
+    if (in.proc) in.proc->lpVtbl->release(in.proc);
+    if (in.comp) {
+        in.comp->lpVtbl->terminate(in.comp);
+        in.comp->lpVtbl->release(in.comp);
+    }
+    in = Inst();
+}
+
+// One process call with a transport context. Returns false if output was not silent.
+struct Proc {
+    float l[4096], r[4096];
+    float *ch[2] = {l, r};
+    Steinberg_Vst_AudioBusBuffers out{};
+    Steinberg_Vst_ProcessContext ctx{};
+    Steinberg_Vst_ProcessData d{};
+};
+static tres run_block(Inst &in, Proc &p, int n, bool playing, double ppq, double tempo, bool silent_check = true)
+{
+    for (int i = 0; i < n; i++) p.l[i] = p.r[i] = 1.0f;   // plugin must overwrite
+    p.out.numChannels = 2;
+    p.out.Steinberg_Vst_AudioBusBuffers_channelBuffers32 = p.ch;
+    p.ctx.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid |
+                  Steinberg_Vst_ProcessContext_StatesAndFlags_kProjectTimeMusicValid |
+                  (playing ? Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying : 0);
+    p.ctx.sampleRate = 48000;
+    p.ctx.tempo = tempo;
+    p.ctx.projectTimeMusic = ppq;
+    p.d.processMode = Steinberg_Vst_ProcessModes_kRealtime;
+    p.d.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+    p.d.numSamples = n;
+    p.d.numInputs = 0;
+    p.d.numOutputs = 1;
+    p.d.outputs = &p.out;
+    p.d.processContext = &p.ctx;
+    tres r = in.proc->lpVtbl->process(in.proc, &p.d);
+    if (silent_check) {
+        bool silent = true;
+        for (int i = 0; i < n; i++) if (p.l[i] != 0.0f || p.r[i] != 0.0f) silent = false;
+        CHECK(silent, "output not silent");
+        CHECK(p.out.silenceFlags == 3, "silenceFlags %llu", (unsigned long long)p.out.silenceFlags);
+    }
+    return r;
+}
+
+static void save_bmp(HWND child, int w, int h, const char *name);
+static void start_inst(Inst &in)
+{
+    Steinberg_Vst_SpeakerArrangement st = Steinberg_Vst_SpeakerArr_kStereo;
+    CHECK(in.proc->lpVtbl->setBusArrangements(in.proc, nullptr, 0, &st, 1) == OK, "stereo out refused");
+    in.comp->lpVtbl->activateBus(in.comp, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kOutput, 0, 1);
+    Steinberg_Vst_ProcessSetup su{};
+    su.processMode = Steinberg_Vst_ProcessModes_kRealtime;
+    su.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+    su.maxSamplesPerBlock = 4096;
+    su.sampleRate = 48000;
+    CHECK(in.proc->lpVtbl->setupProcessing(in.proc, &su) == OK, "setupProcessing");
+    CHECK(in.comp->lpVtbl->setActive(in.comp, 1) == OK, "setActive");
+    in.proc->lpVtbl->setProcessing(in.proc, 1);
+}
+static void stop_inst(Inst &in)
+{
+    in.proc->lpVtbl->setProcessing(in.proc, 0);
+    in.comp->lpVtbl->setActive(in.comp, 0);
+}
+
+// A pattern with something in every column, used by state and editor.
+static ptv::Project demo_project()
+{
+    ptv::Project p;
+    p.name = "Demo";
+    p.pattern = 3;
+    for (int t = 0; t < 16; t++) {
+        ptv::Track &tr = p.pat.track[t];
+        tr.length = 31;
+        for (int s = t % 4; s < 32; s += 4 + (t % 3)) {
+            tr.step[s].note = (int8_t)(36 + (t * 5 + s) % 48);
+            tr.step[s].instrument = (uint8_t)t;
+            if (s % 3 == 0) tr.step[s].fx[0] = {(uint8_t)(1 + t % 20), (uint8_t)(s * 4)};
+            if (s % 5 == 0) tr.step[s].fx[1] = {(uint8_t)(3 + t % 15), (uint8_t)(100 + s)};
+        }
+        if (t == 2) tr.step[20].note = ptv::kNoteOff;
+        if (t == 5) tr.length = 23;      // shorter track
+    }
+    p.patterns.clear();
+    p.patterns[3] = p.pat;
+    return p;
+}
+
+// ---------------- groups ----------------
+static void grp_factory()
+{
+    Steinberg_PFactoryInfo fi{};
+    CHECK(g_fac->lpVtbl->getFactoryInfo(g_fac, &fi) == OK, "getFactoryInfo");
+    CHECK(!strcmp(fi.vendor, "Cryptic Bliss"), "vendor '%s'", fi.vendor);
+    CHECK(g_fac->lpVtbl->countClasses(g_fac) == 1, "class count");
+    Steinberg_PClassInfo ci{};
+    CHECK(g_fac->lpVtbl->getClassInfo(g_fac, 0, &ci) == OK, "getClassInfo");
+    CHECK(!strcmp(ci.category, "Audio Module Class"), "category '%s'", ci.category);
+    CHECK(!strcmp(ci.name, "PTVST"), "name '%s'", ci.name);
+    CHECK(g_fac->lpVtbl->getClassInfo(g_fac, 1, &ci) != OK, "class 1 should not exist");
+    void *o = nullptr;
+    CHECK(g_fac->lpVtbl->queryInterface(g_fac, Steinberg_IPluginFactory2_iid, &o) == OK && o, "IPluginFactory2");
+    if (o) {
+        Steinberg_IPluginFactory2 *f2 = (Steinberg_IPluginFactory2 *)o;
+        Steinberg_PClassInfo2 c2{};
+        CHECK(f2->lpVtbl->getClassInfo2(f2, 0, &c2) == OK, "getClassInfo2");
+        CHECK(strstr(c2.subCategories, "Instrument") != nullptr, "subCategories '%s'", c2.subCategories);
+        CHECK(c2.version[0] != 0, "version empty");
+        f2->lpVtbl->release(f2);
+    }
+    Steinberg_TUID bad = {};
+    o = nullptr;
+    CHECK(g_fac->lpVtbl->createInstance(g_fac, (Steinberg_FIDString)bad, (Steinberg_FIDString)Steinberg_Vst_IComponent_iid, &o) != OK && !o, "unknown class created");
+}
+
+static void grp_process()
+{
+    Inst in = open_inst();
+    CHECK(in.comp && in.proc && in.ctrl, "interfaces missing");
+    if (!in.comp || !in.proc) return;
+    void *requirements = nullptr;
+    CHECK(in.proc->lpVtbl->queryInterface(in.proc, Steinberg_Vst_IProcessContextRequirements_iid, &requirements) == OK &&
+          requirements, "process context requirements missing");
+    if (requirements) {
+        auto *r = (Steinberg_Vst_IProcessContextRequirements *)requirements;
+        auto flags = r->lpVtbl->getProcessContextRequirements(r);
+        CHECK((flags & Steinberg_Vst_IProcessContextRequirements_Flags_kNeedTempo) &&
+              (flags & Steinberg_Vst_IProcessContextRequirements_Flags_kNeedProjectTimeMusic), "tempo requirements");
+        r->lpVtbl->release(r);
+    }
+    CHECK(in.comp->lpVtbl->getBusCount(in.comp, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kOutput) == 8, "audio out buses");
+    CHECK(in.comp->lpVtbl->getBusCount(in.comp, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kInput) == 1, "audio in buses");
+    CHECK(in.comp->lpVtbl->getBusCount(in.comp, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kInput) == 1, "event in buses");
+    CHECK(in.comp->lpVtbl->getBusCount(in.comp, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kOutput) == 1, "event out buses");
+    Steinberg_Vst_BusInfo bi{};
+    CHECK(in.comp->lpVtbl->getBusInfo(in.comp, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kOutput, 0, &bi) == OK && bi.channelCount == 2, "bus info");
+    Steinberg_Vst_SpeakerArrangement mono = 1;
+    CHECK(in.proc->lpVtbl->setBusArrangements(in.proc, nullptr, 0, &mono, 1) != OK, "mono out accepted");
+    CHECK(in.proc->lpVtbl->canProcessSampleSize(in.proc, Steinberg_Vst_SymbolicSampleSizes_kSample32) == OK, "32 bit");
+    CHECK(in.proc->lpVtbl->canProcessSampleSize(in.proc, Steinberg_Vst_SymbolicSampleSizes_kSample64) != OK, "64 bit claimed");
+    start_inst(in);
+
+    // 120 BPM, 48 kHz, 512 samples: rows follow floor(ppq * 4) % 32
+    Proc p;
+    double ppq = 0;
+    int wrong = 0;
+    const double per_block = 512.0 / 48000.0 * 120.0 / 60.0;
+    for (int b = 0; b < 400; b++) {
+        run_block(in, p, 512, true, ppq, 120.0, b < 3);
+        int want = (int)((long long)std::floor(ppq * 4 + 1e-9) % 32);
+        if (g_info()->last_row != want) wrong++;
+        ppq += per_block;
+    }
+    CHECK(wrong == 0, "%d blocks with a wrong row", wrong);
+    CHECK(g_info()->last_playing == 1, "not playing");
+    CHECK(std::fabs(g_info()->last_tempo - 120.0) < 1e-9, "tempo %f", g_info()->last_tempo);
+    // exact step borders, negative positions (pre-roll) and a loop jump back
+    run_block(in, p, 64, true, 2.0, 98.5);
+    CHECK(g_info()->last_row == 8, "row at beat 2: %d", g_info()->last_row);
+    CHECK(std::fabs(g_info()->last_tempo - 98.5) < 1e-9, "tempo change");
+    run_block(in, p, 64, true, 7.999, 98.5);
+    CHECK(g_info()->last_row == 31, "row before wrap: %d", g_info()->last_row);
+    run_block(in, p, 64, true, 8.0, 98.5);
+    CHECK(g_info()->last_row == 0, "row after wrap: %d", g_info()->last_row);
+    run_block(in, p, 64, true, -0.25, 98.5);
+    CHECK(g_info()->last_row == 31, "row in pre-roll: %d", g_info()->last_row);
+    run_block(in, p, 64, false, 3.0, 98.5);
+    CHECK(g_info()->last_row == 31 && g_info()->last_playing == 0, "stopped position retained: row %d", g_info()->last_row);
+    run_block(in, p, 64, false, 0.0, 120.0);
+    CHECK(g_info()->last_row == 31, "host rewind changed stopped position: %d", g_info()->last_row);
+    CHECK(std::fabs(g_info()->last_tempo - 120.0) < 1e-9, "stopped host tempo: %.2f", g_info()->last_tempo);
+    run_block(in, p, 64, true, 3.0, 120.0);
+    CHECK(g_info()->last_row == 12, "restart follows the host position: %d", g_info()->last_row);
+    run_block(in, p, 64, true, 3.5, 120.0);
+    CHECK(g_info()->last_row == 14, "restart advances with the host: %d", g_info()->last_row);
+    run_block(in, p, 64, false, 0.0, 120.0);
+    CHECK(g_info()->last_row == 14, "second stop holds: %d", g_info()->last_row);
+    // no context at all (some hosts during export setup) and odd block sizes
+    p.d.processContext = nullptr;
+    CHECK(in.proc->lpVtbl->process(in.proc, &p.d) == OK, "process without context");
+    CHECK(run_block(in, p, 1, true, 0.0, 120.0) == OK, "1 sample block");
+    CHECK(run_block(in, p, 4096, true, 0.0, 120.0) == OK, "4096 sample block");
+    // zero output buses (parameter flush)
+    Steinberg_Vst_ProcessData empty{};
+    empty.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+    CHECK(in.proc->lpVtbl->process(in.proc, &empty) == OK, "process with no buses");
+    stop_inst(in);
+    close_inst(in);
+}
+
+static uint32_t pixel_at(HWND child, int w, int h, int x, int y);
+struct TestEvents {
+    Steinberg_Vst_IEventListVtbl *vt;
+    std::vector<Steinberg_Vst_Event> events;
+};
+static tres CALL test_event_add(void *t, Steinberg_Vst_Event *e)
+{
+    ((TestEvents *)t)->events.push_back(*e);
+    return OK;
+}
+static Steinberg_int32 CALL test_event_count(void *t) { return (Steinberg_int32)((TestEvents *)t)->events.size(); }
+static tres CALL test_event_get(void *t, Steinberg_int32 i, Steinberg_Vst_Event *e)
+{
+    auto &v = ((TestEvents *)t)->events;
+    if (i < 0 || (size_t)i >= v.size()) return Steinberg_kInvalidArgument;
+    *e = v[i]; return OK;
+}
+static Steinberg_Vst_IEventListVtbl test_events_vt = {
+    s_qi, h_ref, h_ref, test_event_count, test_event_get, test_event_add
+};
+static void grp_audio()
+{
+    // Generate a local PCM fixture. No user samples or connected devices are touched.
+    std::string path = g_out + "\\audio_fixture.wav";
+    FILE *f = fopen(path.c_str(), "wb");
+    CHECK(f != nullptr, "fixture creation");
+    if (!f) return;
+    const uint32_t frames = 8192, bytes = frames*2, riff = bytes+36, fmt_size = 16, rate = 44100, byte_rate = 88200;
+    const uint16_t pcm = 1, channels = 1, align = 2, bits = 16;
+    fwrite("RIFF", 1, 4, f); fwrite(&riff, 4, 1, f); fwrite("WAVEfmt ", 1, 8, f);
+    fwrite(&fmt_size, 4, 1, f); fwrite(&pcm, 2, 1, f); fwrite(&channels, 2, 1, f);
+    fwrite(&rate, 4, 1, f); fwrite(&byte_rate, 4, 1, f); fwrite(&align, 2, 1, f); fwrite(&bits, 2, 1, f);
+    fwrite("data", 1, 4, f); fwrite(&bytes, 4, 1, f);
+    for (unsigned i = 0; i < frames; ++i) {
+        int16_t x = (int16_t)(12000 * std::sin(i * 0.06));
+        fwrite(&x, 2, 1, f);
+    }
+    fclose(f);
+    ptv::Project project;
+    auto &inst = project.instrument[0];
+    inst.active = true; inst.source_path = path; inst.volume = 50; inst.panning = 50;
+    inst.end = 65535; inst.bit_depth = 16;
+    for (int t = 0; t < 2; ++t) { project.pat.track[t].step[0].note = 48; project.pat.track[t].step[0].instrument = 0; }
+    auto &ms = project.pat.track[8].step[0];
+    ms.note = 48; ms.instrument = 48; ms.fx[0] = {ptv::ce::FX_MIDI_CHORD, 1};
+    Inst in = open_inst();
+    Stream state = make_stream(ptv::save_state(project, ptv::EditorPrefs{}));
+    CHECK(in.comp->lpVtbl->setState(in.comp, IBS(state)) == OK, "audio state");
+    start_inst(in);
+    in.comp->lpVtbl->activateBus(in.comp, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kOutput, 1, 1);
+    float l[512]{}, r[512]{}, al[512]{}, ar[512]{};
+    float *main_ch[] = {l,r}, *aux_ch[] = {al,ar};
+    Steinberg_Vst_AudioBusBuffers buses[2]{};
+    buses[0].numChannels = buses[1].numChannels = 2;
+    buses[0].Steinberg_Vst_AudioBusBuffers_channelBuffers32 = main_ch;
+    buses[1].Steinberg_Vst_AudioBusBuffers_channelBuffers32 = aux_ch;
+    Steinberg_Vst_ProcessContext ctx{};
+    ctx.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying |
+                Steinberg_Vst_ProcessContext_StatesAndFlags_kProjectTimeMusicValid |
+                Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid;
+    ctx.tempo = 120; ctx.sampleRate = 48000;
+    TestEvents events{&test_events_vt, {}};
+    Steinberg_Vst_ProcessData d{};
+    d.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+    d.numSamples = 512; d.numOutputs = 2; d.outputs = buses; d.processContext = &ctx;
+    d.outputEvents = (Steinberg_Vst_IEventList *)&events;
+    CHECK(in.proc->lpVtbl->process(in.proc, &d) == OK, "audio process");
+    double main_energy = 0, aux_energy = 0;
+    for (int i = 0; i < 512; ++i) { main_energy += l[i]*l[i]; aux_energy += al[i]*al[i]; }
+    CHECK(main_energy > 0 && aux_energy > 0, "main %.3f aux %.3f", main_energy, aux_energy);
+    CHECK(events.events.size() == 3, "chord note-ons %zu", events.events.size());
+    ctx.state &= ~Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying;
+    ctx.projectTimeMusic = 0;
+    in.proc->lpVtbl->process(in.proc, &d);
+    CHECK(events.events.size() == 6, "chord note-offs %zu", events.events.size());
+    Steinberg_IPlugView *view = in.ctrl->lpVtbl->createView(in.ctrl, "editor");
+    HWND parent = CreateWindowExW(0, L"STATIC", L"host", WS_POPUP, 0, 0, 1600, 900, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(view && view->lpVtbl->attached(view, parent, "HWND") == OK, "transport editor");
+    HWND child = GetWindow(parent, GW_CHILD);
+    ctx.state |= Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying;
+    ctx.projectTimeMusic = 2;
+    in.proc->lpVtbl->process(in.proc, &d);
+    CHECK(g_info()->last_row == 8, "audio restart follows the host: %d", g_info()->last_row);
+    ctx.projectTimeMusic = 4;
+    in.proc->lpVtbl->process(in.proc, &d);
+    pixel_at(child, 1520, 820, 0, 0); // observe playing before the stop
+    ctx.state &= ~Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying;
+    ctx.projectTimeMusic = 0;
+    in.proc->lpVtbl->process(in.proc, &d);
+    pixel_at(child, 1520, 820, 0, 0);
+    CHECK(g_info()->cursor_row == 16, "stopped cursor %d", g_info()->cursor_row);
+    // Started in the PTVST window: from step 1, whatever position the stopped host reports.
+    auto space = [&]() { view->lpVtbl->onKeyDown(view, ' ', 7, 0); view->lpVtbl->onKeyUp(view, ' ', 7, 0); };
+    auto block = [&](bool play, double ppq) {
+        if (play) ctx.state |= Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying;
+        else ctx.state &= ~Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying;
+        ctx.projectTimeMusic = ppq;
+        in.proc->lpVtbl->process(in.proc, &d);
+    };
+    view->lpVtbl->onKeyDown(view, 0, 45, 0);      // mixer: the meters of the playing tracks move, then fall back
+    pixel_at(child, 1520, 820, 0, 0);
+    SendMessageW(child, WM_TIMER, 1, 0);
+    pixel_at(child, 1520, 820, 0, 0);
+    save_bmp(child, 1520, 820, "mixer_playing.bmp");
+    auto green = [&]() {                          // green pixels: only the meters have them here
+        int n = 0;
+        for (int y = 90; y < 640; y += 4) { COLORREF c = pixel_at(child, 1520, 820, 40, y); n += GetGValue(c) > 120 && GetRValue(c) < 120; }
+        return n;
+    };
+    int loud = green();
+    for (int i = 0; i < 60; ++i) SendMessageW(child, WM_TIMER, 1, 0);
+    CHECK(loud > 20 && green() == 0, "mixer meter: %d lit points, later %d", loud, green());
+    view->lpVtbl->onKeyDown(view, 0, 40, 0);      // pattern
+    space(); block(false, 5);
+    CHECK(g_info()->last_playing == 1 && g_info()->last_row == 0, "window start: playing %d row %d", g_info()->last_playing, g_info()->last_row);
+    for (int i = 0; i < 12; ++i) block(false, 5);
+    CHECK(g_info()->last_row == 1, "window start runs on its own: %d", g_info()->last_row);
+    // The host starts meanwhile: it takes over, at its position.
+    block(true, 5);
+    CHECK(g_info()->last_playing == 1 && g_info()->last_row == 20, "host takes over: %d", g_info()->last_row);
+    // Space while the host runs: PTVST pauses, then joins again where the host is.
+    space(); block(true, 5.5);
+    CHECK(g_info()->last_playing == 0, "space did not pause");
+    space(); block(true, 6);
+    CHECK(g_info()->last_playing == 1 && g_info()->last_row == 24, "rejoin at the host position: %d", g_info()->last_row);
+    block(false, 6);
+    CHECK(g_info()->last_playing == 0, "local playback came back after the host stopped");
+    view->lpVtbl->removed(view); view->lpVtbl->release(view); DestroyWindow(parent);
+    stop_inst(in); close_inst(in);
+    DeleteFileA(path.c_str());
+}
+
+static void grp_state()
+{
+    Inst in = open_inst();
+    if (!in.comp) { CHECK(false, "no instance"); return; }
+    // fresh state loads into the model library too
+    Stream s0 = make_stream();
+    CHECK(in.comp->lpVtbl->getState(in.comp, IBS(s0)) == OK, "getState fresh");
+    ptv::Project pr;
+    ptv::EditorPrefs ep;
+    CHECK(ptv::load_state(pr, ep, s0.d.data(), s0.d.size()), "fresh state unreadable");
+    CHECK(pr.trackCount == 16 && pr.pat.length() == 32, "fresh defaults %d %d", pr.trackCount, pr.pat.length());
+    // round trip of a filled project
+    ptv::Project demo = demo_project();
+    ptv::EditorPrefs pref;
+    pref.width = 1500;
+    pref.height = 900;
+    pref.zoom = 18;
+    std::vector<uint8_t> blob = ptv::save_state(demo, pref);
+    Stream s1 = make_stream(blob);
+    CHECK(in.comp->lpVtbl->setState(in.comp, IBS(s1)) == OK, "setState demo");
+    Stream s2 = make_stream();
+    CHECK(in.comp->lpVtbl->getState(in.comp, IBS(s2)) == OK, "getState demo");
+    CHECK(s2.d == blob, "round trip differs (%zu vs %zu bytes)", s2.d.size(), blob.size());
+    // garbage and truncated data are refused and change nothing
+    Stream bad = make_stream({'X', 'Y', 'Z', '1', 2, 3});
+    CHECK(in.comp->lpVtbl->setState(in.comp, IBS(bad)) != OK, "garbage accepted");
+    std::vector<uint8_t> cut(blob.begin(), blob.begin() + (long)(blob.size() / 2));
+    Stream half = make_stream(cut);
+    CHECK(in.comp->lpVtbl->setState(in.comp, IBS(half)) != OK, "truncated accepted");
+    Stream s3 = make_stream();
+    in.comp->lpVtbl->getState(in.comp, IBS(s3));
+    CHECK(s3.d == blob, "refused state changed the project");
+    // controller state calls are harmless on the single component
+    Stream s4 = make_stream();
+    CHECK(in.ctrl->lpVtbl->getState(in.ctrl, IBS(s4)) == OK, "controller getState");
+    s2.pos = 0;
+    CHECK(in.ctrl->lpVtbl->setComponentState(in.ctrl, IBS(s2)) == OK, "setComponentState");
+    close_inst(in);
+}
+
+// ---- editor ----
+static void save_bmp(HWND child, int w, int h, const char *name)
+{
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void *bits = nullptr;
+    HDC sdc = GetDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HDC dc = CreateCompatibleDC(sdc);
+    HGDIOBJ old = SelectObject(dc, bmp);
+    SendMessageW(child, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT);
+    GdiFlush();
+    std::string path = g_out + "\\" + name;
+    FILE *f = fopen(path.c_str(), "wb");
+    if (f) {
+        BITMAPFILEHEADER fh{};
+        fh.bfType = 0x4D42;
+        fh.bfOffBits = sizeof fh + sizeof bi.bmiHeader;
+        fh.bfSize = fh.bfOffBits + (DWORD)(w * h * 4);
+        fwrite(&fh, sizeof fh, 1, f);
+        fwrite(&bi.bmiHeader, sizeof bi.bmiHeader, 1, f);
+        fwrite(bits, (size_t)w * h * 4, 1, f);
+        fclose(f);
+    }
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    DeleteObject(bmp);
+    ReleaseDC(nullptr, sdc);
+}
+static void view_size(Steinberg_IPlugView *v, int w, int h)
+{
+    Steinberg_ViewRect r{0, 0, w, h};
+    v->lpVtbl->checkSizeConstraint(v, &r);
+    v->lpVtbl->onSize(v, &r);
+}
+static void key(HWND child, int vk) { SendMessageW(child, WM_KEYDOWN, (WPARAM)vk, 0); }
+
+// Paints the editor into a bitmap and returns the color at x, y as 0xRRGGBB.
+static uint32_t pixel_at(HWND child, int w, int h, int x, int y)
+{
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void *bits = nullptr;
+    HDC sdc = GetDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HDC dc = CreateCompatibleDC(sdc);
+    HGDIOBJ old = SelectObject(dc, bmp);
+    SendMessageW(child, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT);
+    GdiFlush();
+    uint32_t c = ((uint32_t *)bits)[y * w + x] & 0xFFFFFF;   // BGRA in memory = 0x00RRGGBB
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    DeleteObject(bmp);
+    ReleaseDC(nullptr, sdc);
+    return c;
+}
+
+static void grp_editor()
+{
+    Inst in = open_inst();
+    if (!in.comp || !in.ctrl) { CHECK(false, "no instance"); return; }
+    std::vector<uint8_t> blob = ptv::save_state(demo_project(), ptv::EditorPrefs());
+    Stream s = make_stream(blob);
+    in.comp->lpVtbl->setState(in.comp, IBS(s));
+    start_inst(in);
+
+    CHECK(in.ctrl->lpVtbl->createView(in.ctrl, "other") == nullptr, "unknown view name");
+    Steinberg_IPlugView *v = in.ctrl->lpVtbl->createView(in.ctrl, "editor");
+    CHECK(v != nullptr, "createView");
+    if (!v) { close_inst(in); return; }
+    CHECK(v->lpVtbl->isPlatformTypeSupported(v, "HWND") == Steinberg_kResultTrue, "HWND support");
+    CHECK(v->lpVtbl->isPlatformTypeSupported(v, "NSView") != Steinberg_kResultTrue, "NSView claimed");
+    CHECK(v->lpVtbl->canResize(v) == Steinberg_kResultTrue, "canResize");
+    Steinberg_ViewRect r{};
+    v->lpVtbl->getSize(v, &r);
+    CHECK(r.right == 1520 && r.bottom == 820, "default size %d x %d", r.right, r.bottom);
+    Steinberg_ViewRect tiny{0, 0, 10, 10};
+    v->lpVtbl->checkSizeConstraint(v, &tiny);
+    CHECK(tiny.right >= 480 && tiny.bottom >= 320, "min size %d x %d", tiny.right, tiny.bottom);
+
+    HWND parent = CreateWindowExW(0, L"STATIC", L"host", WS_POPUP, 0, 0, 2000, 1300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(v->lpVtbl->attached(v, parent, "HWND") == OK, "attached");
+    HWND child = GetWindow(parent, GW_CHILD);
+    CHECK(child != nullptr, "no child window");
+    CHECK(g_info()->windows_alive == 1, "windows alive %d", g_info()->windows_alive);
+
+    // sizes: more space = more rows / tracks, never stretched fonts
+    struct { int w, h; const char *name; } sz[] = {
+        {1280, 720, "editor_1280x720.bmp"}, {800, 480, "editor_800x480.bmp"}, {1920, 1080, "editor_1920x1080.bmp"}};
+    int rows[3] = {}, tracks[3] = {}, font[3] = {}, tops[3] = {};
+    for (int i = 0; i < 3; i++) {
+        view_size(v, sz[i].w, sz[i].h);
+        RECT cr;
+        GetClientRect(child, &cr);
+        CHECK(cr.right == sz[i].w && cr.bottom == sz[i].h, "child size %ld x %ld", cr.right, cr.bottom);
+        save_bmp(child, sz[i].w, sz[i].h, sz[i].name);
+        rows[i] = g_info()->vis_rows;
+        tracks[i] = g_info()->vis_tracks;
+        font[i] = g_info()->font_px;
+        tops[i] = g_info()->top;
+    }
+    // 32 steps fit at 1280 x 720 and 1920 x 1080: shown from step 1. At 800 x 480 the
+    // cursor (step 1) is in the middle like on the Tracker.
+    for (int i = 0; i < 3; ++i)
+        CHECK(tops[i] == (rows[i] >= 32 ? 0 : -(rows[i] / 2)), "top %d rows %d", tops[i], rows[i]);
+    CHECK(tracks[2] > 0 && tracks[2] <= 16, "1920 wide shows %d tracks", tracks[2]);
+    CHECK(tracks[1] < tracks[0] && tracks[0] <= tracks[2], "tracks %d %d %d", tracks[0], tracks[1], tracks[2]);
+    CHECK(rows[1] < rows[0] && rows[0] < rows[2], "rows %d %d %d", rows[0], rows[1], rows[2]);
+    CHECK(font[1] <= font[0] && font[0] <= font[2], "font %d %d %d", font[0], font[1], font[2]);
+    Steinberg_ViewRect r2{};
+    v->lpVtbl->getSize(v, &r2);
+    CHECK(r2.right == 1920 && r2.bottom == 1080, "getSize after onSize");
+
+    // cursor: 4 x right = next track, down, tab, page down, end
+    view_size(v, 1280, 720);
+    for (int i = 0; i < 4; i++) key(child, VK_RIGHT);
+    save_bmp(child, 1280, 720, "editor_cursor.bmp");
+    CHECK(g_info()->cursor_track == 1 && g_info()->cursor_col == 0, "cursor after right: %d/%d", g_info()->cursor_track, g_info()->cursor_col);
+    key(child, VK_DOWN);
+    key(child, VK_DOWN);
+    key(child, VK_UP);
+    save_bmp(child, 1280, 720, "editor_cursor.bmp");
+    CHECK(g_info()->cursor_row == 1, "cursor row %d", g_info()->cursor_row);
+    key(child, VK_NEXT);
+    key(child, VK_NEXT);
+    key(child, VK_NEXT);
+    save_bmp(child, 1280, 720, "editor_cursor.bmp");
+    CHECK(g_info()->cursor_row == 31, "page down clamps to 31: %d", g_info()->cursor_row);
+    key(child, VK_HOME);
+    for (int i = 0; i < 20; i++) key(child, VK_TAB);
+    save_bmp(child, 1280, 720, "editor_cursor.bmp");
+    CHECK(g_info()->cursor_track == 15 && g_info()->cursor_row == 0, "tab to last track: %d row %d", g_info()->cursor_track, g_info()->cursor_row);
+    CHECK(g_info()->first_track + g_info()->vis_tracks == 16, "last track scrolled into view (first %d, %d visible)", g_info()->first_track, g_info()->vis_tracks);
+    save_bmp(child, 1280, 720, "editor_last_track.bmp");
+    // back to track 1 (shift+tab needs GetKeyState, so left arrows)
+    for (int i = 0; i < 15 * 4; i++) key(child, VK_LEFT);
+    save_bmp(child, 1280, 720, "editor_cursor.bmp");
+    CHECK(g_info()->cursor_track == 0 && g_info()->cursor_col == 0, "back to track 1: %d/%d", g_info()->cursor_track, g_info()->cursor_col);
+    // click: second visible track, instrument column, two rows below the middle
+    {
+        const PtvstTestInfo &i0 = *g_info();
+        int x = i0.num_w + i0.track_w + i0.cell_pad + 5 * i0.char_w;
+        int y = i0.grid_top + (2 - i0.top) * i0.row_h + i0.row_h / 2;
+        SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+        save_bmp(child, 1280, 720, "editor_click.bmp");
+        CHECK(g_info()->cursor_track == 1 && g_info()->cursor_col == 1 && g_info()->cursor_row == 2,
+              "click went to track %d col %d row %d", g_info()->cursor_track, g_info()->cursor_col, g_info()->cursor_row);
+        // wheel down 3 notches
+        SendMessageW(child, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(short)(-3 * WHEEL_DELTA)), MAKELPARAM(x, y));
+        save_bmp(child, 1280, 720, "editor_click.bmp");
+        CHECK(g_info()->cursor_row == 5, "wheel: row %d", g_info()->cursor_row);
+        // click in the header or the row numbers changes nothing
+        SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(2, y));
+        SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, g_info()->grid_top - 2));   // track header
+        save_bmp(child, 1280, 720, "editor_click.bmp");
+        CHECK(g_info()->cursor_track == 1 && g_info()->cursor_row == 5, "click outside moved the cursor");
+    }
+
+    // record mode: Esc toggles a red frame around the tracker field
+    {
+        int fx = 1, fy = g_info()->grid_top + 3 * g_info()->row_h;
+        CHECK(g_info()->rec == 0, "rec on at start");
+        uint32_t off = pixel_at(child, 1280, 720, fx, fy);
+        key(child, VK_ESCAPE);
+        uint32_t on = pixel_at(child, 1280, 720, fx, fy);
+        save_bmp(child, 1280, 720, "editor_rec.bmp");
+        CHECK(g_info()->rec == 1, "Esc did not switch rec on");
+        CHECK(on == 0xcd1818, "frame color %06x", on);
+        CHECK(pixel_at(child, 1280, 720, 1279, fy) == 0xcd1818, "right edge not red");
+        CHECK(pixel_at(child, 1280, 720, 640, g_info()->grid_top - g_info()->row_h) == 0xcd1818, "top edge not red");
+        CHECK(off != 0xcd1818, "frame already there before Esc");
+        key(child, VK_ESCAPE);
+        uint32_t again = pixel_at(child, 1280, 720, fx, fy);
+        CHECK(g_info()->rec == 0 && again == off, "second Esc did not remove the frame: rec %d, %06x vs %06x", g_info()->rec, again, off);
+    }
+    // keys from the host through IPlugView::onKeyDown (VST3 key codes)
+    {
+        int col = g_info()->cursor_col, row = g_info()->cursor_row;
+        CHECK(v->lpVtbl->onKeyDown(v, 0, 13, 0) == Steinberg_kResultTrue, "onKeyDown right refused");
+        CHECK(v->lpVtbl->onKeyDown(v, 0, 14, 0) == Steinberg_kResultTrue, "onKeyDown down refused");
+        pixel_at(child, 1280, 720, 0, 0);
+        CHECK(g_info()->cursor_col == col + 1 && g_info()->cursor_row == row + 1, "onKeyDown moved to col %d row %d", g_info()->cursor_col, g_info()->cursor_row);
+        v->lpVtbl->onKeyDown(v, 0, 11, 0);
+        v->lpVtbl->onKeyDown(v, 0, 12, 0);
+        pixel_at(child, 1280, 720, 0, 0);
+        CHECK(g_info()->cursor_col == col && g_info()->cursor_row == row, "left/up back: col %d row %d", g_info()->cursor_col, g_info()->cursor_row);
+        CHECK(v->lpVtbl->onKeyDown(v, 0, 6, 0) == Steinberg_kResultTrue, "onKeyDown Esc");
+        pixel_at(child, 1280, 720, 0, 0);
+        CHECK(g_info()->rec == 1, "Esc through onKeyDown");
+        v->lpVtbl->onKeyDown(v, 0, 6, 0);
+        CHECK(v->lpVtbl->onKeyDown(v, 0, 99, 0) == Steinberg_kResultFalse, "unknown key taken");
+    }
+    // focus: taken from the bare frame window, not from a frame with other controls
+    {
+        SetFocus(parent);
+        SendMessageW(child, WM_TIMER, 1, 0);
+        CHECK(GetFocus() == child, "focus not taken from the frame (focus %p)", (void *)GetFocus());
+        HWND other = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 10, 10, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+        SetFocus(parent);
+        SendMessageW(child, WM_TIMER, 1, 0);
+        CHECK(GetFocus() == parent, "focus taken from a frame with other children");
+        DestroyWindow(other);
+    }
+    // playing: playhead in the middle, step 6 (row 5)
+    Proc p;
+    run_block(in, p, 256, true, 5.0 / 4.0, 120.0);
+    CHECK(g_info()->last_row == 5, "row %d", g_info()->last_row);
+    save_bmp(child, 1280, 720, "editor_playing.bmp");
+    run_block(in, p, 256, false, 0.0, 120.0);
+
+    CHECK(v->lpVtbl->removed(v) == OK, "removed");
+    CHECK(g_info()->windows_alive == 0, "window left after removed: %d", g_info()->windows_alive);
+    // attach again (hosts do this when the window is reopened)
+    CHECK(v->lpVtbl->attached(v, parent, "HWND") == OK, "attached again");
+    CHECK(g_info()->windows_alive == 1, "windows alive %d", g_info()->windows_alive);
+    v->lpVtbl->removed(v);
+    v->lpVtbl->release(v);
+    CHECK(g_info()->views_alive == 0, "views alive %d", g_info()->views_alive);
+    // release without removed() must not leak the window
+    v = in.ctrl->lpVtbl->createView(in.ctrl, "editor");
+    v->lpVtbl->attached(v, parent, "HWND");
+    v->lpVtbl->release(v);
+    CHECK(g_info()->windows_alive == 0 && g_info()->views_alive == 0, "leak after release without removed");
+    // the editor size is part of the saved state
+    Stream st = make_stream();
+    in.comp->lpVtbl->getState(in.comp, IBS(st));
+    ptv::Project pr;
+    ptv::EditorPrefs ep;
+    CHECK(ptv::load_state(pr, ep, st.d.data(), st.d.size()) && ep.width == 1280 && ep.height == 720, "editor size not saved: %d x %d", ep.width, ep.height);
+    DestroyWindow(parent);
+    stop_inst(in);
+    close_inst(in);
+}
+
+// ---- Tracker files (ce_format, project_io), no plugin needed ----
+static std::vector<uint8_t> file_bytes(const std::wstring &path)
+{
+    std::vector<uint8_t> d;
+    FILE *f = _wfopen(path.c_str(), L"rb");
+    if (!f) return d;
+    uint8_t b[65536];
+    size_t n;
+    while ((n = fread(b, 1, sizeof b, f)) > 0) d.insert(d.end(), b, b + n);
+    fclose(f);
+    return d;
+}
+static std::vector<std::wstring> dir_list(const std::wstring &pattern, bool dirs)
+{
+    std::vector<std::wstring> r;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return r;
+    do {
+        bool isdir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (isdir == dirs && wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) r.push_back(fd.cFileName);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return r;
+}
+// An old style pattern file (version <= 5, 6 bytes a step) with 8 tracks.
+static std::vector<uint8_t> old_pattern(int version, int length)
+{
+    std::vector<uint8_t> d(ptv::ce::k8TracksV5, 0);
+    d[0] = 'K'; d[1] = 'S'; d[2] = 2;
+    for (int i = 0; i < 4; i++) d[8 + i] = (uint8_t)version;
+    d[12] = (uint8_t)(ptv::ce::k8TracksV5 & 255);
+    d[13] = (uint8_t)(ptv::ce::k8TracksV5 >> 8);
+    for (int t = 0; t < 8; t++) {
+        uint8_t *tr = d.data() + ptv::ce::kTracksOffset + t * (1 + 128 * 6);
+        tr[0] = (uint8_t)(length - 1);
+        for (int s = 0; s < 128; s++) tr[1 + s * 6] = 0xFF;     // empty note
+    }
+    return d;
+}
+static uint8_t *old_step(std::vector<uint8_t> &d, int t, int s) { return d.data() + ptv::ce::kTracksOffset + t * (1 + 128 * 6) + 1 + s * 6; }
+
+static void grp_files()
+{
+    using namespace ptv;
+    char b[8];
+    // ---- step text, as the CE pattern editor shows it ----
+    struct { uint8_t type, value; const char *want; } fx[] = {
+        {0, 0, "----"}, {ce::FX_VOLUME, 100, "V100"}, {ce::FX_PANNING, 0, "P-50"}, {ce::FX_TEMPO, 60, "T120"},
+        {ce::FX_TEMPO, 4, "TSTP"}, {ce::FX_REVERSE_PLAYBACK, 1, "r<<<"}, {ce::FX_REVERSE_PLAYBACK, 0, "r>>>"},
+        {ce::FX_ROLL, 13, "Rv 4"}, {ce::FX_ROLL, 5, "R  6"}, {ce::FX_CHANCE, 101, "C GL"}, {ce::FX_CHANCE, 103, "C1:1"},
+        {ce::FX_CHANCE, 50, "C 50"}, {ce::FX_CHANCE, 145, "CS21"}, {ce::FX_MIDI_CHORD, 1, "0 27"}, {ce::FX_ARP, 6, "A/ 1"},
+        {ce::FX_MICROTUNING, 99, "M  0"}, {ce::FX_TUNE, 0, "U-24"}, {ce::FX_SAMPLE_SLICE, 0, "S  1"},
+        {ce::FX_AMP_ENV, 0x1F, "w 1F"}, {ce::FX_BREAK_PATTERN, 1, "xBRK"}, {ce::FX_VOLUME_LFO, 9, "g  1"},
+        {ce::FX_FILTER_LFO, 0, "j128"}, {ce::FX_OFF, 0, "!OFF"}, {ce::FX_SEND_CC_A, 127, "a127"}, {200, 5, "----"}};
+    for (auto &f : fx) {
+        ce::fx_text(Fx{f.type, f.value}, b);
+        CHECK(!strcmp(b, f.want), "fx %u/%u: '%s', want '%s'", f.type, f.value, b, f.want);
+    }
+    Step st;
+    struct { int8_t note; uint8_t instr; const char *n, *i; } steps[] = {
+        {48, 0, "C4", "01"}, {61, 47, "C#5", "48"}, {-1, 48, "---", "M01"}, {-1, 63, "---", "M16"}, {-1, 64, "---", "S1"},
+        {kNoteOff, 5, "OFF", "--"}, {kNoteOffCut, 5, "CUT", "--"}, {kNoteOffFade, 5, "FAD", "--"}, {-1, 3, "---", "--"},
+        {0, 9, "C0", "10"}, {120, 50, "C10", "M03"}};
+    for (auto &x : steps) {
+        st.note = x.note;
+        st.instrument = x.instr;
+        char n[5], i[4];
+        ce::note_text(st, n);
+        ce::instr_text(st, i);
+        CHECK(!strcmp(n, x.n) && !strcmp(i, x.i), "step %d/%u: '%s' '%s', want '%s' '%s'", x.note, x.instr, n, i, x.n, x.i);
+    }
+    // ---- volume conversion of old files (float maths like the CE) ----
+    CHECK(ce::volume_1117_to_1118(0) == 0 && ce::volume_1117_to_1118(100) == 51 && ce::volume_1117_to_1118(1) == 10,
+          "1117->1118: %u %u %u", ce::volume_1117_to_1118(0), ce::volume_1117_to_1118(100), ce::volume_1117_to_1118(1));
+    CHECK(ce::volume_1300_to_1302(1) == 1 && ce::volume_1300_to_1302(100) == 100 && ce::volume_1300_to_1302(0) == 0,
+          "1300->1302: %u %u", ce::volume_1300_to_1302(1), ce::volume_1300_to_1302(100));
+
+    // ---- pattern files ----
+    uint8_t modes[kInstruments];
+    for (uint8_t &m : modes) m = ce::kPlayModeUnknown;
+    modes[3] = ce::kPlayModeBeatSlice;
+    std::string err;
+    Pattern p;
+    {   // version 1: volume FX converted twice, beat slice notes shifted, MIDI tracks cleared
+        std::vector<uint8_t> d = old_pattern(1, 16);
+        uint8_t *s0 = old_step(d, 0, 0);
+        s0[0] = 48; s0[1] = 0; s0[2] = ce::FX_VOLUME; s0[3] = 100; s0[4] = ce::FX_PANNING; s0[5] = 77;
+        uint8_t *s1 = old_step(d, 1, 2);
+        s1[0] = 60; s1[1] = 3;                                   // beat slice instrument
+        uint8_t *s2 = old_step(d, 1, 3);
+        s2[0] = 5; s2[1] = 3;                                    // shifted below 0: clamped
+        uint8_t *s3 = old_step(d, 2, 4);
+        s3[0] = 60; s3[1] = 4;                                   // not beat slice
+        uint8_t *s4 = old_step(d, 3, 20);                        // past the track end: untouched
+        s4[0] = 50; s4[1] = 0; s4[2] = ce::FX_VOLUME; s4[3] = 100;
+        uint8_t *s5 = old_step(d, 4, 0);                         // MIDI instrument: untouched
+        s5[0] = 50; s5[1] = 50; s5[2] = ce::FX_VOLUME; s5[3] = 100;
+        CHECK(ce::read_pattern(d.data(), d.size(), 24, modes, p, err), "v1 pattern: %s", err.c_str());
+        const Step &a = p.track[0].step[0];
+        uint8_t want = ce::volume_1300_to_1302(ce::volume_1117_to_1118(100));
+        CHECK(a.note == 48 && a.fx[0].type == ce::FX_VOLUME && a.fx[0].value == want && a.fx[1].value == 77,
+              "v1 volume fx: %u (want %u)", a.fx[0].value, want);
+        CHECK(want == 52 || want == 51, "51 -> 1302: %u", want);
+        CHECK(a.volume == -1 && a.micromove == -1, "v5->v6 defaults");
+        CHECK(p.track[1].step[2].note == 48 && p.track[1].step[3].note == 0, "beat slice shift: %d %d", p.track[1].step[2].note, p.track[1].step[3].note);
+        CHECK(p.track[2].step[4].note == 60, "non beat slice moved: %d", p.track[2].step[4].note);
+        CHECK(p.track[3].step[20].fx[0].value == 100, "step past the end converted");
+        CHECK(p.track[4].step[0].fx[0].value == 100, "MIDI instrument converted");
+        bool midi_empty = true;
+        for (int t = 8; t < 16; t++) {
+            if (p.track[t].length != 15) midi_empty = false;
+            for (int s = 0; s < 128; s++)
+                if (p.track[t].step[s].note != kNoteEmpty || p.track[t].step[s].fx[0].type) midi_empty = false;
+        }
+        CHECK(midi_empty, "tracks 9-16 not cleared");
+        CHECK(p.length() == 16 && p.track[7].length == 15, "length %d", p.length());
+        // no CRC at the end (4 bytes shorter) is fine for old files, other sizes are not
+        CHECK(ce::read_pattern(d.data(), d.size() - 4, 24, modes, p, err), "v1 without CRC: %s", err.c_str());
+        CHECK(!ce::read_pattern(d.data(), d.size() - 5, 24, modes, p, err), "odd size accepted");
+        d[13] = 0;
+        CHECK(!ce::read_pattern(d.data(), d.size(), 24, modes, p, err), "wrong header size accepted");
+        CHECK(!ce::read_pattern(d.data(), 10, 24, modes, p, err), "10 bytes accepted");
+    }
+    {   // version 4: no FX conversion, no beat slice shift
+        std::vector<uint8_t> d = old_pattern(4, 32);
+        uint8_t *s0 = old_step(d, 0, 0);
+        s0[0] = 60; s0[1] = 3; s0[2] = ce::FX_VOLUME; s0[3] = 80;
+        CHECK(ce::read_pattern(d.data(), d.size(), 24, modes, p, err), "v4: %s", err.c_str());
+        CHECK(p.track[0].step[0].note == 60 && p.track[0].step[0].fx[0].value == 80, "v4 changed: %d %u",
+              p.track[0].step[0].note, p.track[0].step[0].fx[0].value);
+    }
+    {   // version 6 round trip, then a 12 track file: tracks 13-16 cleared
+        Pattern q;
+        for (int t = 0; t < 16; t++) {
+            q.track[t].length = (uint8_t)(10 + t);
+            q.track[t].step[t].note = (int8_t)(30 + t);
+            q.track[t].step[t].instrument = (uint8_t)(t * 3);
+            q.track[t].step[t].fx[1] = {ce::FX_GLIDE, (uint8_t)t};
+            q.track[t].step[t].volume = (int8_t)(t * 5);
+            q.track[t].step[t].micromove = (int8_t)t;
+        }
+        std::vector<uint8_t> d = ce::write_pattern(q);
+        CHECK(d.size() == ce::k16Tracks, "v6 size %zu", d.size());
+        CHECK(ce::read_pattern(d.data(), d.size(), 24, modes, p, err), "v6: %s", err.c_str());
+        CHECK(!memcmp(&p, &q, sizeof p), "v6 round trip differs");
+        std::vector<uint8_t> d12(d.begin(), d.begin() + ce::k12Tracks);
+        d12[12] = (uint8_t)(ce::k12Tracks & 255);
+        d12[13] = (uint8_t)(ce::k12Tracks >> 8);
+        CHECK(ce::read_pattern(d12.data(), d12.size(), 24, modes, p, err), "12 tracks: %s", err.c_str());
+        CHECK(p.track[11].step[11].note == 41 && p.track[12].step[12].note == kNoteEmpty && p.track[12].length == 10,
+              "12 track file: %d %d %d", p.track[11].step[11].note, p.track[12].step[12].note, p.track[12].length);
+        std::vector<uint8_t> big(ce::k16Tracks + 1, 0);
+        CHECK(!ce::read_pattern(big.data(), big.size(), 24, modes, p, err), "too long accepted");
+    }
+    {   // project.mt: the newest layout written by hand
+        std::vector<uint8_t> d(16 + 2304 + 4, 0);
+        d[0] = 'M'; d[1] = 'T'; d[8] = 18;
+        d[12] = (uint8_t)(d.size() & 255);
+        d[13] = (uint8_t)(d.size() >> 8);
+        d[16] = 4; d[17] = 2; d[18] = 9;                          // song 4 2 9
+        float tempo = 87.5f;
+        memcpy(&d[272 + 176], &tempo, 4);
+        d[272 + 4] = 2;                                           // actual pattern
+        d[272 + 7] = 36;                                          // root note
+        d[272 + 1000] = 7;                                        // patternDiv: every 8
+        d[272 + 1789] = 1;                                        // 8 tracks
+        memcpy(&d[272 + 792 + 21], "bass", 4);
+        memcpy(&d[272 + 1267 + 8], "synth", 5);
+        memcpy(&d[272 + 1792], "Hand made", 9);
+        ce::ProjectInfo pi;
+        CHECK(ce::read_project_file(d.data(), d.size(), pi, err), "project v18: %s", err.c_str());
+        CHECK(pi.tempo == 87.5f && pi.actual_pattern == 2 && pi.root_note == 36 && pi.step_div == 8 && pi.track_count == 8,
+              "project values %.1f %d %d %d %d", pi.tempo, pi.actual_pattern, pi.root_note, pi.step_div, pi.track_count);
+        CHECK(pi.song.size() == 3 && pi.song[2] == 9, "song %zu", pi.song.size());
+        CHECK(pi.track_name[0] == "Track 1" && pi.track_name[1] == "bass" && pi.track_name[9] == "synth" && pi.track_name[10] == "Midi 11",
+              "names '%s' '%s' '%s' '%s'", pi.track_name[0].c_str(), pi.track_name[1].c_str(), pi.track_name[9].c_str(), pi.track_name[10].c_str());
+        CHECK(pi.name == "Hand made", "name '%s'", pi.name.c_str());
+        d[8] = 9;                                                 // old file: values reset like the CE
+        CHECK(ce::read_project_file(d.data(), d.size(), pi, err) && pi.root_note == 24 && pi.step_div == 4 && pi.track_count == 16 &&
+              pi.track_name[9] == "Midi 10", "old project defaults %d %d %d", pi.root_note, pi.step_div, pi.track_count);
+        d[0] = 'X';
+        CHECK(!ce::read_project_file(d.data(), d.size(), pi, err), "bad id accepted");
+    }
+
+    // ---- the real sample projects (read only) ----
+    char envdir[MAX_PATH] = {};
+    GetEnvironmentVariableA("PTVST_TEST_PROJECTS", envdir, MAX_PATH);
+    if (!envdir[0] || GetFileAttributesA(envdir) == INVALID_FILE_ATTRIBUTES) {
+        printf("  (no sample projects: set PTVST_TEST_PROJECTS)\n");
+        return;
+    }
+    std::wstring root = from_utf8(envdir);
+    int projects = 0, pattern_files = 0, exact = 0;
+    for (const std::wstring &name : dir_list(root + L"\\*", true)) {
+        std::wstring dir = root + L"\\" + name;
+        if (GetFileAttributesW((dir + L"\\project.mt").c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        Project pr;
+        LoadReport rep;
+        bool ok = load_project_folder(dir, pr, rep, err);
+        std::string n8 = to_utf8(name);
+        CHECK(ok, "%s: %s", n8.c_str(), err.c_str());
+        if (!ok) continue;
+        projects++;
+        std::vector<std::wstring> files = dir_list(dir + L"\\patterns\\pattern_*.mtp", false);
+        CHECK(rep.patterns == (int)files.size() && rep.problems.empty(), "%s: %d of %zu patterns, %zu problems%s%s", n8.c_str(),
+              rep.patterns, files.size(), rep.problems.size(), rep.problems.empty() ? "" : ": ", rep.problems.empty() ? "" : rep.problems[0].c_str());
+        CHECK(pr.name == n8 && pr.trackCount == 16 && pr.patterns.count(pr.pattern), "%s: name '%s' tracks %d pattern %d",
+              n8.c_str(), pr.name.c_str(), pr.trackCount, pr.pattern);
+        CHECK(rep.instruments > 0, "%s: no instruments", n8.c_str());
+        // version 4 files need no translation: every field must equal the file bytes
+        for (const std::wstring &f : files) {
+            pattern_files++;
+            std::vector<uint8_t> d = file_bytes(dir + L"\\patterns\\" + f);
+            if (d.size() < 16 || d[8] != 4) continue;
+            int num = _wtoi(f.c_str() + 8);
+            const Pattern &pt = pr.patterns[num];
+            bool same = true;
+            for (int t = 0; t < 8; t++) {
+                uint8_t *tr = d.data() + ce::kTracksOffset + t * (1 + 128 * 6);
+                if (pt.track[t].length != (tr[0] > 127 ? 127 : tr[0])) same = false;
+                for (int s = 0; s < 128; s++) {
+                    const uint8_t *x = tr + 1 + s * 6;
+                    const Step &y = pt.track[t].step[s];
+                    if ((uint8_t)y.note != x[0] || y.instrument != x[1] || y.fx[0].type != x[2] || y.fx[0].value != x[3] ||
+                        y.fx[1].type != x[4] || y.fx[1].value != x[5])
+                        same = false;
+                }
+            }
+            for (int t = 8; t < 16; t++)
+                if (pt.track[t].length != pt.track[0].length || pt.track[t].step[0].note != kNoteEmpty) same = false;
+            CHECK(same, "%s: %s differs from the file", n8.c_str(), to_utf8(f).c_str());
+            exact++;
+        }
+        if (n8 == "Isobutane - Fifuci")
+            CHECK(pr.track_name[0] == "tape" && pr.track_name[1] == "bass" && pr.track_name[7] == "fifi", "Isobutane names '%s'", pr.track_name[0].c_str());
+        if (n8 == "Arcologies - Ask The Stars")
+            CHECK(pr.tempo == 174.0f && pr.song.size() == 35 && pr.song[0] == 22, "Arcologies %.1f %zu", pr.tempo, pr.song.size());
+    }
+    CHECK(projects > 0, "no projects found in %s", envdir);
+    printf("  %d sample projects, %d pattern files, %d compared byte by byte\n", projects, pattern_files, exact);
+}
+
+// ---- opening a project in the editor ----
+static void grp_project()
+{
+    char envdir[MAX_PATH] = {};
+    GetEnvironmentVariableA("PTVST_TEST_PROJECTS", envdir, MAX_PATH);
+    std::wstring root = ptv::from_utf8(envdir);
+    std::wstring dir = root + L"\\Isobutane - Fifuci";
+    if (!envdir[0] || GetFileAttributesW((dir + L"\\project.mt").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        printf("  (no sample projects: set PTVST_TEST_PROJECTS)\n");
+        return;
+    }
+    Inst in = open_inst();
+    if (!in.comp || !in.ctrl) { CHECK(false, "no instance"); return; }
+    start_inst(in);
+    Steinberg_IPlugView *v = in.ctrl->lpVtbl->createView(in.ctrl, "editor");
+    HWND parent = CreateWindowExW(0, L"STATIC", L"host", WS_POPUP, 0, 0, 2000, 1300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    v->lpVtbl->attached(v, parent, "HWND");
+    HWND child = GetWindow(parent, GW_CHILD);
+    view_size(v, 1920, 1080);
+    PtvstTestInfo *ti = g_info();
+    int opened = ti->opened, failed = ti->open_failed;
+
+    // a folder without project.mt: refused, nothing changes
+    wcscpy(ti->open_dir, root.c_str());
+    CHECK(v->lpVtbl->onKeyDown(v, 'o', 0, 4) == Steinberg_kResultTrue, "Ctrl+O refused");
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->open_failed == failed + 1 && ti->opened == opened, "bad folder: opened %d failed %d", ti->opened, ti->open_failed);
+    CHECK(ti->pattern == 1, "pattern after a failed open: %d", ti->pattern);
+
+    // the real project
+    ptv::Project want;
+    ptv::LoadReport rep;
+    std::string err;
+    CHECK(ptv::load_project_folder(dir, want, rep, err), "load: %s", err.c_str());
+    wcsncpy(ti->open_dir, dir.c_str(), 259);
+    v->lpVtbl->onKeyDown(v, 'o', 0, 4);
+    save_bmp(child, 1920, 1080, "editor_project.bmp");
+    CHECK(ti->opened == opened + 1, "project not opened");
+    CHECK(ti->pattern == want.pattern && ti->track_count == 16, "shows pattern %d (want %d), %d tracks", ti->pattern, want.pattern, ti->track_count);
+    // next / previous pattern (Ctrl+PgDn / Ctrl+PgUp)
+    int first = ti->pattern;
+    int next = want.next_pattern(first, 1);
+    v->lpVtbl->onKeyDown(v, 0, 16, 4);
+    save_bmp(child, 1920, 1080, "editor_project_next.bmp");
+    CHECK(ti->pattern == next && next != first, "next pattern %d (want %d)", ti->pattern, next);
+    v->lpVtbl->onKeyDown(v, 0, 15, 4);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->pattern == first, "previous pattern %d (want %d)", ti->pattern, first);
+    // the audio thread loops over the length of the pattern shown
+    Proc p;
+    run_block(in, p, 64, true, (want.pat.length() + 1) / 4.0, 120.0);
+    CHECK(ti->last_row == 1, "row %d for length %d (one step after the loop)", ti->last_row, want.pat.length());
+    run_block(in, p, 64, false, 0, 120.0);
+    // everything is in the saved state
+    Stream st = make_stream();
+    in.comp->lpVtbl->getState(in.comp, IBS(st));
+    ptv::Project pr;
+    ptv::EditorPrefs ep;
+    CHECK(ptv::load_state(pr, ep, st.d.data(), st.d.size()), "state unreadable");
+    CHECK(pr.name == want.name && pr.patterns.size() == want.patterns.size() && pr.pattern == first && pr.song == want.song &&
+              pr.track_name[0] == "tape" && pr.tempo == want.tempo && pr.instrument[0].sample == want.instrument[0].sample,
+          "state: '%s' %zu patterns, pattern %d", pr.name.c_str(), pr.patterns.size(), pr.pattern);
+    bool same = true;
+    for (auto &kv : want.patterns)
+        if (!pr.patterns.count(kv.first) || memcmp(&pr.patterns[kv.first], &kv.second, sizeof(ptv::Pattern))) same = false;
+    CHECK(same, "patterns in the state differ");
+    // a second instance gets it back through setState
+    Inst in2 = open_inst();
+    st.pos = 0;
+    CHECK(in2.comp->lpVtbl->setState(in2.comp, IBS(st)) == OK, "setState with a project");
+    Stream st2 = make_stream();
+    in2.comp->lpVtbl->getState(in2.comp, IBS(st2));
+    CHECK(st2.d == st.d, "state round trip differs (%zu vs %zu bytes)", st2.d.size(), st.d.size());
+    close_inst(in2);
+
+    v->lpVtbl->removed(v);
+    v->lpVtbl->release(v);
+    DestroyWindow(parent);
+    stop_inst(in);
+    close_inst(in);
+}
+
+// ---------------- menus: FILE, EDIT, PREFERENCES ----------------
+static void click_rect(HWND child, const int r[4])
+{
+    SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM((r[0] + r[2]) / 2, (r[1] + r[3]) / 2));
+    SendMessageW(child, WM_LBUTTONUP, 0, MAKELPARAM((r[0] + r[2]) / 2, (r[1] + r[3]) / 2));
+}
+
+// Index of the menu entry with this text in the last paint, -1 if none
+static int menu_entry(PtvstTestInfo *ti, const char *text)
+{
+    for (int i = 0; i < ti->menu_count; i++)
+        if (!strcmp(ti->menu_item_text[i], text)) return i;
+    return -1;
+}
+
+static std::string settings_file()
+{
+    char dir[MAX_PATH] = {};
+    GetEnvironmentVariableA("PTVST_SETTINGS_DIR", dir, MAX_PATH);
+    FILE *f = fopen((std::string(dir) + "\\settings.ini").c_str(), "r");
+    if (!f) return "";
+    std::string s;
+    char b[256];
+    while (fgets(b, sizeof b, f)) s += b;
+    fclose(f);
+    return s;
+}
+
+static void grp_menu()
+{
+    Inst in = open_inst();
+    if (!in.comp || !in.ctrl) { CHECK(false, "no instance"); return; }
+    start_inst(in);
+    Steinberg_IPlugView *v = in.ctrl->lpVtbl->createView(in.ctrl, "editor");
+    HWND parent = CreateWindowExW(0, L"STATIC", L"host", WS_POPUP, 0, 0, 2000, 1300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    v->lpVtbl->attached(v, parent, "HWND");
+    HWND child = GetWindow(parent, GW_CHILD);
+    view_size(v, 1920, 1080);
+    PtvstTestInfo *ti = g_info();
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->menu_open == -1 && ti->mbar[0][2] > ti->mbar[0][0] && ti->mbar[1][0] >= ti->mbar[0][2] &&
+              ti->mbar[2][0] >= ti->mbar[1][2] && ti->hardware_menu[0] >= ti->mbar[2][2] &&
+              ti->mbar[3][0] >= ti->hardware_menu[2],
+          "menu titles %d-%d %d-%d %d-%d", ti->mbar[0][0], ti->mbar[0][2], ti->mbar[1][0], ti->mbar[1][2], ti->mbar[2][0], ti->mbar[2][2]);
+
+    // FILE: a click opens it; no project folder yet: reload and show are greyed
+    click_rect(child, ti->mbar[0]);
+    save_bmp(child, 1920, 1080, "editor_menu_file.bmp");
+    CHECK(ti->menu_open == 0 && ti->menu_count == 9, "FILE: open %d, %d entries", ti->menu_open, ti->menu_count);
+    int e_open = menu_entry(ti, "Open project..."), e_reload = menu_entry(ti, "Reload project");
+    CHECK(e_open >= 0 && (ti->menu_item_flags[e_open] & 1) && e_reload >= 0 && !(ti->menu_item_flags[e_reload] & 1),
+          "FILE entries: open %d reload %d", e_open, e_reload);
+    // sliding over EDIT switches menus
+    SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM((ti->mbar[1][0] + ti->mbar[1][2]) / 2, (ti->mbar[1][1] + ti->mbar[1][3]) / 2));
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->menu_open == 1 && ti->menu_count == 10, "EDIT: open %d, %d entries", ti->menu_open, ti->menu_count);
+    int e_undo = menu_entry(ti, "Undo"), e_rec = menu_entry(ti, "Record mode");
+    CHECK(e_undo >= 0 && !(ti->menu_item_flags[e_undo] & 1) && e_rec >= 0 && !(ti->menu_item_flags[e_rec] & 2), "EDIT: undo %d rec %d", e_undo, e_rec);
+    save_bmp(child, 1920, 1080, "editor_menu_edit.bmp");
+    // choosing an entry closes the menu and does it
+    int rec = ti->rec;
+    if (e_rec >= 0) click_rect(child, ti->menu_item[e_rec]);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->menu_open == -1 && ti->rec == !rec, "Record mode from the menu: open %d rec %d", ti->menu_open, ti->rec);
+    click_rect(child, ti->mbar[1]);
+    pixel_at(child, 1920, 1080, 0, 0);
+    e_rec = menu_entry(ti, "Record mode");
+    CHECK(e_rec >= 0 && (ti->menu_item_flags[e_rec] & 2), "Record mode not checked");
+    // a greyed entry does nothing and the menu stays
+    if (e_undo >= 0) click_rect(child, ti->menu_item[e_undo]);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->menu_open == 1, "greyed entry closed the menu");
+    // Esc closes the menu only; the next Esc is record mode again
+    key(child, VK_ESCAPE);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->menu_open == -1 && ti->rec == !rec, "Esc on the menu: open %d rec %d", ti->menu_open, ti->rec);
+    key(child, VK_ESCAPE);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->rec == rec, "Esc after the menu");
+
+    // a click elsewhere only closes the menu
+    click_rect(child, ti->mbar[0]);
+    int row = ti->cursor_row;
+    SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ti->num_w + 40, ti->grid_top + ti->row_h * 5 + 2));
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->menu_open == -1 && ti->cursor_row == row, "click outside: open %d row %d (was %d)", ti->menu_open, ti->cursor_row, row);
+
+    // keys: right/left go through the menus, down + Enter chooses
+    click_rect(child, ti->mbar[0]);
+    key(child, VK_RIGHT);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->menu_open == 1, "Right: %d", ti->menu_open);
+    key(child, VK_LEFT);
+    key(child, VK_LEFT);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->menu_open == 4, "Left twice: %d", ti->menu_open);
+    key(child, VK_RIGHT);                     // FILE again
+    int failed = ti->open_failed;
+    GetCurrentDirectoryW(259, ti->open_dir);   // no project here
+    key(child, VK_DOWN); key(child, VK_DOWN); // New project, then Open project
+    key(child, VK_RETURN);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->menu_open == -1 && ti->open_failed == failed + 1, "Down + Enter: open %d failed %d", ti->menu_open, ti->open_failed - failed);
+    ti->open_dir[0] = 0;
+
+    // PREFERENCES: font size, Tracker settings (saved in settings.ini)
+    click_rect(child, ti->mbar[3]);
+    save_bmp(child, 1920, 1080, "editor_menu_prefs.bmp");
+    CHECK(ti->menu_open == 4 && ti->menu_count == 11, "PREFERENCES: %d entries", ti->menu_count);
+    int e_auto = menu_entry(ti, "Automatic"), e_16 = menu_entry(ti, "16 px");
+    int e_18 = menu_entry(ti, "18 px");
+    CHECK(e_auto >= 0 && e_18 >= 0 && (ti->menu_item_flags[e_18] & 2) && e_16 >= 0, "font entries");
+    if (e_16 >= 0) click_rect(child, ti->menu_item[e_16]);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->font_px == 16, "font %d after 16 px", ti->font_px);
+    click_rect(child, ti->mbar[3]);
+    pixel_at(child, 1920, 1080, 0, 0);
+    int e_pads = menu_entry(ti, "Light pads when pressed");
+    CHECK(e_pads >= 0 && (ti->menu_item_flags[e_pads] & 2) && (ti->menu_item_flags[menu_entry(ti, "16 px")] & 2), "pads entry / 16 px not checked");
+    if (e_pads >= 0) click_rect(child, ti->menu_item[e_pads]);
+    CHECK(settings_file().find("pad_feedback=0") != std::string::npos, "settings.ini: '%s'", settings_file().c_str());
+    click_rect(child, ti->mbar[3]);
+    pixel_at(child, 1920, 1080, 0, 0);
+    e_pads = menu_entry(ti, "Light pads when pressed");
+    CHECK(e_pads >= 0 && !(ti->menu_item_flags[e_pads] & 2), "pads still checked");
+    if (e_pads >= 0) click_rect(child, ti->menu_item[e_pads]);
+    CHECK(settings_file().find("pad_feedback=1") != std::string::npos, "settings.ini after the second click");
+    click_rect(child, ti->mbar[3]);
+    pixel_at(child, 1920, 1080, 0, 0);
+    int e_a = menu_entry(ti, "Automatic");
+    if (e_a >= 0) click_rect(child, ti->menu_item[e_a]);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(ti->menu_open == -1, "menu still open");
+
+    // FILE > Reload project, with a real project: the pattern shown stays
+    char envdir[MAX_PATH] = {};
+    GetEnvironmentVariableA("PTVST_TEST_PROJECTS", envdir, MAX_PATH);
+    std::wstring dir = ptv::from_utf8(envdir) + L"\\Isobutane - Fifuci";
+    if (envdir[0] && GetFileAttributesW((dir + L"\\project.mt").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        wcsncpy(ti->open_dir, dir.c_str(), 259);
+        v->lpVtbl->onKeyDown(v, 'o', 0, 4);
+        v->lpVtbl->onKeyDown(v, 0, 16, 4);    // next pattern
+        pixel_at(child, 1920, 1080, 0, 0);
+        int pattern = ti->pattern, opened = ti->opened;
+        click_rect(child, ti->mbar[0]);
+        pixel_at(child, 1920, 1080, 0, 0);
+        int e_rl = menu_entry(ti, "Reload project");
+        CHECK(e_rl >= 0 && (ti->menu_item_flags[e_rl] & 1), "Reload greyed with a project");
+        if (e_rl >= 0) click_rect(child, ti->menu_item[e_rl]);
+        pixel_at(child, 1920, 1080, 0, 0);
+        CHECK(ti->opened == opened + 1 && ti->pattern == pattern, "reload: opened %d, pattern %d (was %d)", ti->opened - opened, ti->pattern, pattern);
+        CHECK(v->lpVtbl->onKeyDown(v, 'r', 0, 4) == Steinberg_kResultTrue && ti->opened == opened + 2, "Ctrl+R");
+    } else {
+        printf("  (no sample projects: reload not tested)\n");
+    }
+
+    v->lpVtbl->removed(v);
+    v->lpVtbl->release(v);
+    DestroyWindow(parent);
+    stop_inst(in);
+    close_inst(in);
+}
+
+// ---------------- Tracker screens: Instrument Parameters, Sample Loader ----------------
+static void put16(std::vector<uint8_t> &d, size_t at, uint16_t v) { d[at] = (uint8_t)v; d[at + 1] = (uint8_t)(v >> 8); }
+static void put32(std::vector<uint8_t> &d, size_t at, uint32_t v) { for (int k = 0; k < 4; k++) d[at + k] = (uint8_t)(v >> (8 * k)); }
+static void putf(std::vector<uint8_t> &d, size_t at, float f) { uint32_t u; memcpy(&u, &f, 4); put32(d, at, u); }
+
+// A .pti as the Tracker writes it: header, strInstrument (size bytes), CRC, then extra bytes of sample data
+static std::vector<uint8_t> make_pti(int version, uint16_t size, size_t extra, bool crc = true)
+{
+    std::vector<uint8_t> d(16 + size + (crc ? 4 : 0) + extra, 0);
+    d[0] = 'T'; d[1] = 'I'; put16(d, 2, 1);
+    for (int k = 8; k < 12; k++) d[k] = (uint8_t)version;
+    put16(d, 12, size);
+    const size_t b = 16;
+    d[b + 0] = 1;
+    memcpy(&d[b + 5], "kick.wav", 8);
+    d[b + 60] = 1;
+    put16(d, b + 62, 100); put16(d, b + 64, 200); put16(d, b + 66, 300); put16(d, b + 68, 65535);
+    putf(d, b + 244, 0.5f); putf(d, b + 248, 2.15f);
+    d[b + 252] = 1; d[b + 253] = 1; d[b + 254] = (uint8_t)(int8_t)-12; d[b + 255] = 25;
+    d[b + 256] = 50; put16(d, b + 258, 7); put16(d, b + 260, 75); d[b + 262] = 40;
+    if (size > 360) d[b + 360] = 3;
+    if (size > 368) { d[b + 368] = 60; d[b + 369] = 10; d[b + 370] = 12; }
+    return d;
+}
+
+static void write_bytes(const std::wstring &path, const std::vector<uint8_t> &d)
+{
+    FILE *f = _wfopen(path.c_str(), L"wb");
+    if (!f) return;
+    fwrite(d.data(), 1, d.size(), f);
+    fclose(f);
+}
+
+// A WAV file: fmt (plain or extensible), a LIST chunk before the data, frames of silence
+static std::vector<uint8_t> make_wav(int rate, int bits, int channels, int frames, int format, bool extensible)
+{
+    std::vector<uint8_t> d;
+    auto s = [&](const char *t) { d.insert(d.end(), t, t + 4); };
+    auto u32 = [&](uint32_t v) { for (int k = 0; k < 4; k++) d.push_back((uint8_t)(v >> (8 * k))); };
+    auto u16 = [&](uint16_t v) { d.push_back((uint8_t)v); d.push_back((uint8_t)(v >> 8)); };
+    s("RIFF"); u32(0); s("WAVE");
+    s("fmt "); u32(extensible ? 40 : 16);
+    u16(extensible ? 0xFFFE : (uint16_t)format); u16((uint16_t)channels); u32((uint32_t)rate);
+    u32((uint32_t)(rate * channels * bits / 8)); u16((uint16_t)(channels * bits / 8)); u16((uint16_t)bits);
+    if (extensible) { u16(22); u16((uint16_t)bits); u32(3); u16((uint16_t)format); for (int k = 0; k < 14; k++) d.push_back(0); }
+    s("LIST"); u32(5); s("INFO"); d.push_back(0); d.push_back(0);   // odd size: one pad byte
+    uint32_t n = (uint32_t)(frames * channels * bits / 8);
+    s("data"); u32(n);
+    d.insert(d.end(), n, 0);
+    uint32_t riff = (uint32_t)d.size() - 8;
+    for (int k = 0; k < 4; k++) d[4 + k] = (uint8_t)(riff >> (8 * k));
+    return d;
+}
+
+static void grp_tools()
+{
+    Inst in = open_inst();
+    if (!in.comp || !in.ctrl) { CHECK(false, "no instance"); return; }
+    ptv::Project p = demo_project();
+    p.instrument[0].active = true;
+    p.pat.track[0].step[0].note = 48;
+    Stream initial = make_stream(ptv::save_state(p, ptv::EditorPrefs{}));
+    in.comp->lpVtbl->setState(in.comp, IBS(initial));
+    start_inst(in);
+    auto *v = in.ctrl->lpVtbl->createView(in.ctrl, "editor");
+    HWND parent = CreateWindowExW(0, L"STATIC", L"host", WS_POPUP, 0, 0, 2000, 1300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(v && v->lpVtbl->attached(v, parent, "HWND") == OK, "tools editor");
+    HWND child = GetWindow(parent, GW_CHILD);
+    view_size(v, 1920, 1080);
+    PtvstTestInfo *ti = g_info();
+    auto state = [&]() {
+        Stream s = make_stream(); in.comp->lpVtbl->getState(in.comp, IBS(s));
+        ptv::Project q; ptv::EditorPrefs e; ptv::load_state(q, e, s.d.data(), s.d.size()); return q;
+    };
+    for (int i=0; i<4; ++i) {
+        CHECK(v->lpVtbl->onKeyDown(v, 0, 44+i, 0) == Steinberg_kResultTrue, "F%d", i+5);
+        pixel_at(child, 1920, 1080, 0, 0);
+        CHECK(ti->screen == 6+i && ti->tool_count > 0, "screen %d fields %d", ti->screen, ti->tool_count);
+    }
+    using namespace ptv::tools;
+    static const int none[4]{};
+    auto paint = [&]() { pixel_at(child, 1920, 1080, 0, 0); };
+    auto field = [&](int kind, int index = 0) -> const int * {
+        paint();
+        for (int i = 0; i < ti->tool_count; ++i) if (ti->tool_kind[i] == kind && ti->tool_index[i] == index) return ti->tool_rect[i];
+        CHECK(false, "field %d/%d missing on screen %d", kind, index, ti->screen);
+        return none;
+    };
+    auto press = [&](int px, int py) {
+        SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(px, py)); SendMessageW(child, WM_LBUTTONUP, 0, MAKELPARAM(px, py)); paint();
+    };
+    // height: 0 = top of the bar or list, 1 = its bottom
+    auto press_at = [&](const int *r, double height) { press((r[0]+r[2])/2, r[1] + (int)((r[3]-r[1]-1)*height)); };
+    auto wheel = [&](const int *r, int notches) {
+        POINT q = {(r[0]+r[2])/2, (r[1]+r[3])/2}; ClientToScreen(child, &q);
+        SendMessageW(child, WM_MOUSEWHEEL, MAKEWPARAM(0, notches*WHEEL_DELTA), MAKELPARAM(q.x, q.y)); paint();
+    };
+    // Config: Tracks -> Grid division by keyboard, then its value one line down
+    key(child, VK_RIGHT); key(child, VK_DOWN); paint(); key(child, VK_RIGHT); key(child, VK_DOWN); paint();
+    CHECK(state().step_div == p.step_div+1, "grid division %d", state().step_div);
+    save_bmp(child, 1920, 1080, "editor_config.bmp");
+
+    v->lpVtbl->onKeyDown(v, 0, 45, 0); // mixer
+    press_at(field(Mute), 0.5);
+    CHECK(state().mix[0].mute, "mute did not persist");
+    press_at(field(Solo), 0.5);
+    CHECK(state().mix[0].solo, "solo did not persist");
+    press_at(field(Volume, 1), 0.5);
+    CHECK(std::abs(state().mix[1].volume-50) <= 1, "volume bar centre: %d", state().mix[1].volume);
+    wheel(field(Volume, 1), 3);
+    CHECK(std::abs(state().mix[1].volume-53) <= 1, "volume wheel: %d", state().mix[1].volume);
+    { const int *r = field(Pan, 2); press(r[2]-3, (r[1]+r[3])/2); }
+    CHECK(state().mix[2].pan == 100, "pan right: %d", state().mix[2].pan);
+    save_bmp(child, 1920, 1080, "editor_mixer.bmp");
+    {   // nothing overlaps, everything is inside the window, at several sizes
+        for (int size = 0; size < 3; ++size) for (int scr = 0; scr < 4; ++scr) {
+            const int w[] = {1920, 1180, 800}, h[] = {1080, 640, 480};
+            view_size(v, w[size], h[size]);
+            v->lpVtbl->onKeyDown(v, 0, (Steinberg_int16)(44+scr), 0);
+            pixel_at(child, w[size], h[size], 0, 0);
+            int bad = 0;
+            for (int i = 0; i < ti->tool_count; ++i) {
+                const int *r = ti->tool_rect[i];
+                if (r[0] < 0 || r[1] < 0 || r[2] > w[size] || r[3] > h[size]) ++bad;
+                for (int j = 0; j < i; ++j) {
+                    const int *q = ti->tool_rect[j];
+                    if (r[0] < q[2] && q[0] < r[2] && r[1] < q[3] && q[1] < r[3]) ++bad;
+                }
+            }
+            const int expected[] = {7, 48, 56, 3};
+            CHECK(!bad && ti->tool_count == expected[scr], "F%d at %dx%d: %d fields, %d misplaced", scr+5, w[size], h[size], ti->tool_count, bad);
+            char name[40]; snprintf(name, sizeof name, "tools_F%d_%d.bmp", scr+5, w[size]);
+            if (size) save_bmp(child, w[size], h[size], name);
+        }
+        view_size(v, 1920, 1080);
+    }
+
+    v->lpVtbl->onKeyDown(v, 0, 44, 0); // envelopes
+    paint();
+    wheel(field(EnvType), -1);         // Off -> Envelope
+    CHECK(state().instrument[0].envelope[0].enable && state().instrument[0].envelope[0].loop == 0, "envelope type");
+    press_at(field(EnvAttack), 0.5);
+    CHECK(std::abs(state().instrument[0].envelope[0].attack-1000) < 60, "attack: half the bar is 1 s, got %d", state().instrument[0].envelope[0].attack);
+    press_at(field(EnvSustain), 0.5);
+    CHECK(std::fabs(state().instrument[0].envelope[0].sustain-0.5f) < 0.02f, "sustain %.2f", state().instrument[0].envelope[0].sustain);
+    save_bmp(child, 1920, 1080, "editor_envelopes.bmp");
+    wheel(field(EnvDest), -5);         // granular length: shares its slot, has its own bit
+    wheel(field(EnvType), -2);
+    CHECK(state().instrument[0].envelope[3].enable == 2 && state().instrument[0].envelope[3].loop == 1, "granular length LFO: %d", state().instrument[0].envelope[3].enable);
+    wheel(field(LfoSpeed), -3);
+    CHECK(state().instrument[0].lfo[3].speed == 3, "LFO speed %d", state().instrument[0].lfo[3].speed);
+    save_bmp(child, 1920, 1080, "editor_envelopes_lfo.bmp");
+    wheel(field(EnvType), -1);         // wavetable envelope
+    wheel(field(WtWarpX), 3); wheel(field(WtWarpY), -2);
+    CHECK(state().instrument[0].lfo[3].bend == 0x3e, "warp %02x", state().instrument[0].lfo[3].bend);
+    save_bmp(child, 1920, 1080, "editor_envelopes_wt.bmp");
+
+    v->lpVtbl->onKeyDown(v, 0, 46, 0); // performance
+    { const int *r = field(PerfRow, 2); press((r[0]+r[2])/2, r[1]+(r[3]-r[1])*3/8); }   // tune, row 1
+    wheel(field(PerfRow, 2), -2);
+    CHECK(state().perf[2].fx == ptv::kPerfTune && state().perf[2].value[1] == 10, "tune value %d", state().perf[2].value[1]);
+    wheel(field(PerfFx, 11), 1);
+    CHECK(state().perf[11].fx == ptv::kPerfFinetuneLfo, "slot 12 effect %d", state().perf[11].fx);
+    press_at(field(PerfTrack, 1), 0.5);
+    save_bmp(child, 1920, 1080, "editor_performance.bmp");
+    {   // a state without the performance block (0.11 and older) opens with the presets
+        Stream s = make_stream(); in.comp->lpVtbl->getState(in.comp, IBS(s));
+        ptv::Project q; ptv::EditorPrefs e;
+        CHECK(ptv::load_state(q, e, s.d.data(), s.d.size()-(4+12*13)) && q.perf[2].value[1] == 12, "state without performance block");
+    }
+    paint();
+    v->lpVtbl->onKeyDown(v, 0, 40, 0); // pattern
+    v->lpVtbl->onKeyDown(v, 'x', 0, 4);
+    CHECK(state().pat.track[0].step[0].note == ptv::kNoteEmpty, "cut");
+    v->lpVtbl->onKeyDown(v, 'z', 0, 4);
+    CHECK(state().pat.track[0].step[0].note == 48, "undo");
+    v->lpVtbl->onKeyDown(v, 'y', 0, 4);
+    CHECK(state().pat.track[0].step[0].note == ptv::kNoteEmpty, "redo");
+    v->lpVtbl->onKeyDown(v, 'v', 0, 4);
+    CHECK(state().pat.track[0].step[0].note == 48, "paste");
+    v->lpVtbl->removed(v); v->lpVtbl->release(v); DestroyWindow(parent);
+    stop_inst(in); close_inst(in);
+}
+
+// ---------------- envelopes, LFOs, saving and stems (engine and export linked into the test) ----------------
+static std::vector<uint8_t> tone_wav(int frames, const std::function<float(int)> &f)
+{
+    std::vector<uint8_t> d(44 + (size_t)frames*2, 0);
+    memcpy(d.data(), "RIFF", 4); put32(d, 4, (uint32_t)d.size()-8); memcpy(&d[8], "WAVEfmt ", 8);
+    put32(d, 16, 16); put16(d, 20, 1); put16(d, 22, 1); put32(d, 24, 44100); put32(d, 28, 88200);
+    put16(d, 32, 2); put16(d, 34, 16); memcpy(&d[36], "data", 4); put32(d, 40, (uint32_t)frames*2);
+    for (int i = 0; i < frames; ++i) put16(d, 44 + (size_t)i*2, (uint16_t)(int16_t)(f(i)*32767));
+    return d;
+}
+struct Sound {
+    std::vector<float> l, r;
+    double rms(double from, double to, bool right = false) const
+    {
+        const auto &x = right ? r : l;
+        size_t a = (size_t)(from*44100), b = std::min(x.size(), (size_t)(to*44100));
+        double s = 0;
+        for (size_t i = a; i < b; ++i) s += x[i]*x[i];
+        return b > a ? std::sqrt(s/(b-a)) : 0;
+    }
+    int crossings(double from, double to) const
+    {
+        int n = 0;
+        for (size_t i = (size_t)(from*44100)+1; i < (size_t)(to*44100) && i < l.size(); ++i) n += l[i-1] < 0 && l[i] >= 0;
+        return n;
+    }
+};
+// Plays note C4 of instrument 1 for `seconds` at 120 BPM (one step = 0.125 s); key up at `off` if >= 0.
+static Sound play_note(const ptv::Project &p, double seconds, double off = -1)
+{
+    ptv::AudioEngine a;
+    a.prepare(44100); a.publish(p);
+    Sound s; int n = (int)(seconds*44100), at = 0;
+    s.l.resize(n); s.r.resize(n);
+    a.begin();
+    a.key(0, 60, true, 1, 44100);
+    while (at < n) {
+        if (off >= 0 && at >= off*44100) { a.key(0, 60, false, 1, 44100); off = -1; }
+        int k = std::min(64, n-at);
+        a.render(&s.l[at], &s.r[at], k, false, 0, 120, 44100, false);
+        at += k;
+    }
+    a.end();
+    return s;
+}
+
+static void grp_engine()
+{
+    using namespace ptv;
+    std::wstring dir(g_out.begin(), g_out.end());
+    std::wstring sine = dir + L"\\engine_sine.wav", ramp = dir + L"\\engine_ramp.wav";
+    write_bytes(sine, tone_wav(44100, [](int i) { return 0.25f*(float)std::sin(i*2*3.14159265358979*441/44100); }));
+    write_bytes(ramp, tone_wav(44100, [](int i) { return i/44100.0f*0.9f; }));
+    Project base;
+    Instrument &bi = base.instrument[0];
+    bi.active = true; bi.source_path = to_utf8(sine); bi.volume = 50; bi.panning = 50; bi.end = 65535;
+    bi.loop2 = 65535; bi.play_mode = 1; bi.bit_depth = 16;
+    double plain = play_note(base, 1).rms(0.1, 0.9);
+    CHECK(plain > 0.17 && plain < 0.185, "plain tone %.4f", plain);
+
+    {   // Performance FX act on armed tracks only, and add to what the instrument sets
+        Project q = base;
+        q.instrument[0].cutoff = 1;
+        q.pat.track[1].step[0].note = 48; q.pat.track[1].step[0].instrument = 0;
+        float level = 0;
+        auto track = [&](int fx, int value, bool armed = true) {
+            Project r = q;
+            r.perf[0] = perf_preset(fx); r.perf[0].row = 1; r.perf[0].value[1] = (int16_t)value;
+            r.perf_tracks = armed ? 2 : 1;
+            AudioEngine a; a.prepare(44100); a.publish(r);
+            Sound s; s.l.resize(44100); s.r.resize(44100);
+            a.begin();
+            for (int at = 0; at < 44100; at += 100) a.render(&s.l[at], &s.r[at], 100, true, at/22050.0, 120, 44100, false);
+            a.end();
+            level = a.take_level(1);
+            return s;
+        };
+        auto crossings = [](const Sound &s) { int n = 0; for (int i = 20001; i < 40000; ++i) n += (s.l[i-1] < 0) != (s.l[i] < 0); return n; };
+        Sound dry = track(kPerfVolume, 0);
+        CHECK(std::fabs(dry.rms(0.1, 0.9)-plain) < 0.01 && level > 0.2 && level < 0.3, "track level %.3f, meter %.3f", dry.rms(0.1, 0.9), level);
+        CHECK(track(kPerfVolume, -100).rms(0.1, 0.9) < 1e-4, "volume -100");
+        double quieter = track(kPerfVolume, -10).rms(0.1, 0.9)/plain;
+        CHECK(quieter > 0.2 && quieter < 0.9, "volume -10: x%.2f", quieter);
+        CHECK(std::fabs(track(kPerfVolume, -100, false).rms(0.1, 0.9)-plain) < 0.01, "effect on a track that is not armed");
+        CHECK(std::abs(crossings(track(kPerfTune, 12)) - 2*crossings(dry)) <= 4, "tune +12");
+        Sound left = track(kPerfPanning, -100);
+        CHECK(left.rms(0.1, 0.9) > 0.1 && left.rms(0.1, 0.9, true) < 1e-4, "panning -100");
+        CHECK(track(kPerfLowPass, -90).rms(0.1, 0.9) < plain*0.2, "low-pass on an instrument without filter");
+        CHECK(track(kPerfHighPass, -90).rms(0.1, 0.9) > plain*0.8, "high-pass at 40 Hz");
+        CHECK(track(kPerfOverdrive, 100).rms(0.1, 0.9) > plain*1.5, "overdrive");
+        Sound echo = track(kPerfDelay, 100);
+        CHECK(std::fabs(echo.rms(0.6, 0.95)-dry.rms(0.6, 0.95)) > 0.02, "delay send");
+
+        // Position effects on a rising ramp: the value tells the place in the sample. A step is 5512.5 frames.
+        q = base;
+        q.instrument[0].source_path = to_utf8(ramp); q.instrument[0].play_mode = 0;
+        q.pat.track[1].step[0].note = 48;
+        auto at = [](const Sound &s, double step) { return s.l[(size_t)(step*5512.5)+300]/0.9; };   // 0-1, 7 ms into the step
+        const double skip = 300/44100.0, one = 5512.5/44100;
+        auto near_to = [](double a, double b) { return std::fabs(a-b) < 0.004; };
+        Sound plain_ramp = track(kPerfPosition, 0);
+        CHECK(near_to(at(plain_ramp, 0), skip) && near_to(at(plain_ramp, 4), skip+4*one), "ramp %.3f %.3f", at(plain_ramp, 0), at(plain_ramp, 4));
+        CHECK(near_to(at(track(kPerfPosition, 25), 0), 0.25+skip), "sample position");
+        CHECK(near_to(at(track(kPerfPosition, 25, false), 0), skip), "sample position on a track that is not armed");
+        Sound cut = track(kPerfEnd, -50);
+        CHECK(cut.rms(0.4, 0.49) > 0.3 && cut.rms(0.55, 0.9) == 0, "sample end %.3f %.3f", cut.rms(0.4, 0.49), cut.rms(0.55, 0.9));
+        CHECK(near_to(at(track(kPerfDirection, 1), 0), 1-skip), "sample playback reversed");
+        Sound again = track(kPerfRepeat, 7);        // every 2 steps
+        CHECK(near_to(at(again, 1), skip+one) && near_to(at(again, 2), skip) && near_to(at(again, 3), skip+one) && near_to(at(again, 6), skip),
+              "step repeater %.3f %.3f %.3f", at(again, 1), at(again, 2), at(again, 6));
+        again = track(kPerfRepeat, 9);              // every half step
+        CHECK(near_to(at(again, 0.5), skip) && near_to(at(again, 3.5), skip), "step repeater 1/2");
+        // Loop 40-60 %, position +50: the loop keeps its length
+        q.instrument[0].play_mode = 1; q.instrument[0].loop1 = 26214; q.instrument[0].loop2 = 39321;
+        Sound moved = track(kPerfPosition, 50);
+        CHECK(near_to(at(moved, 0), 0.5+skip) && near_to(at(moved, 2), 0.5+skip+2*one-0.2), "loop pushed along: %.3f %.3f", at(moved, 0), at(moved, 2));
+        // Pattern effects: steps 1-8 hold notes with their own start through FX_POSITION (10, 20, ...)
+        q.instrument[0].play_mode = 0;
+        q.pat.track[1].length = 7;
+        for (int i = 0; i < 8; ++i) {
+            q.pat.track[1].step[i].note = 48; q.pat.track[1].step[i].instrument = 0;
+            q.pat.track[1].step[i].fx[0] = {22, (uint8_t)(10*i)};
+        }
+        auto played = [&](const Sound &s) { std::string o; for (int i = 0; i < 8; ++i) o += (char)('1' + (int)std::lround((at(s, i)-skip)*10)); return o; };
+        std::string fwd = played(track(kPerfPlayMode, 0)), back = played(track(kPerfPlayMode, 1)), rnd = played(track(kPerfPlayMode, 2));
+        CHECK(fwd == "12345678" && back == "87654321", "play mode %s %s", fwd.c_str(), back.c_str());
+        CHECK(rnd != fwd && rnd.find_first_not_of("12345678") == std::string::npos, "random %s", rnd.c_str());
+        CHECK(played(track(kPerfPlayMode, 3)) == "12341234", "C1 %s", played(track(kPerfPlayMode, 3)).c_str());
+        CHECK(played(track(kPerfPatternLength, 2)) == "12121212", "pattern length 2");
+        CHECK(played(track(kPerfPatternLength, 3, false)) == "12341234", "pattern length needs no armed track");
+        // the repeater on a MIDI track
+        q.pat.track[8].step[0].note = 48; q.pat.track[8].step[0].instrument = 48;
+        q.perf[0] = perf_preset(kPerfRepeat); q.perf[0].row = 1; q.perf[0].value[1] = 8; q.perf_tracks = 1 << 8;
+        AudioEngine a; a.prepare(44100); a.publish(q);
+        int ons = 0; std::vector<float> l(44100), r(44100);
+        a.begin();
+        for (int n = 0; n < 44100; n += 100) a.render(&l[n], &r[n], 100, true, n/22050.0, 120, 44100, false, nullptr, nullptr,
+            [](void *c, int, int, int note, bool on, float, int) { if (on && note == 60) ++*(int *)c; return true; }, &ons);
+        a.end();
+        CHECK(ons == 8, "MIDI repeats: %d", ons);
+        CHECK(perf_text(kPerfRepeat, 9) == "1/2" && perf_text(kPerfPlayMode, 22) == "C20" && perf_text(kPerfPatternLength, 8) == "128" &&
+              perf_text(kPerfDirection, 1) == "<<<" && perf_text(kPerfTune, 5) == "+5" && perf_text(kPerfVolume, 0) == "---", "effect values as text");
+    }
+    // LFO amount (not the envelope's) and speed in steps: square, 8 steps = 1 s at 120 BPM
+    Project p = base;
+    Envelope &amp = p.instrument[0].envelope[0]; Lfo &al = p.instrument[0].lfo[0];
+    amp.enable = 1; amp.loop = 1; amp.amount = 1; al.shape = 3; al.speed = 3; al.amount = 0;
+    Sound s = play_note(p, 1);
+    CHECK(std::fabs(s.rms(0.6, 0.9)/plain-1) < 0.02, "LFO amount 0 still modulates");
+    al.amount = 1; s = play_note(p, 1);
+    CHECK(s.rms(0.1, 0.45) > plain*0.95 && s.rms(0.55, 0.95) < plain*0.02, "amp LFO %.4f %.4f", s.rms(0.1, 0.45), s.rms(0.55, 0.95));
+    al.amount = 0.5f; s = play_note(p, 1);
+    CHECK(std::fabs(s.rms(0.55, 0.95)/plain-0.5) < 0.03, "amp LFO half %.3f", s.rms(0.55, 0.95)/plain);
+
+    // loop 2, one-shot staircase up (shape 112: 2 steps) over 0.8 s; note off does not cut it
+    amp.loop = 2; amp.decay = 800; al.shape = 112; al.amount = 0; al.sustain = 0;
+    s = play_note(p, 1.2, 0.1);
+    CHECK(s.rms(0.05, 0.35) < plain*0.02 && s.rms(0.45, 0.75) > plain*0.95 && s.rms(0.85, 1.1) == 0,
+          "WT env %.4f %.4f %.4f", s.rms(0.05, 0.35), s.rms(0.45, 0.75), s.rms(0.85, 1.1));
+    // freeze point: held, then released over 100 ms
+    amp.release = 100; al.shape = 0; al.sustain = 50;
+    s = play_note(p, 1.5, 1.0);
+    CHECK(std::fabs(s.rms(0.6, 0.95)/plain - std::sqrt(0.5)) < 0.03 && s.rms(1.15, 1.4) == 0,
+          "WT freeze %.3f, after release %.4f", s.rms(0.6, 0.95)/plain, s.rms(1.15, 1.4));
+    // loop 3: gate shape 48 (2 pulses of 50 %) over 8 steps
+    amp.loop = 3; al.shape = 48; al.speed = 3; al.amount = 1; al.sustain = 0;
+    s = play_note(p, 1);
+    CHECK(s.rms(0.05, 0.2) > plain*0.95 && s.rms(0.3, 0.45) < plain*0.02 && s.rms(0.55, 0.7) > plain*0.95 && s.rms(0.8, 0.95) < plain*0.02,
+          "WT LFO %.4f %.4f %.4f %.4f", s.rms(0.05, 0.2), s.rms(0.3, 0.45), s.rms(0.55, 0.7), s.rms(0.8, 0.95));
+
+    // pan and cutoff with loop 3
+    p = base;
+    Instrument *in = &p.instrument[0];
+    in->envelope[1].enable = 1; in->envelope[1].loop = 3; in->lfo[1].shape = 48; in->lfo[1].speed = 8; in->lfo[1].amount = 1;
+    s = play_note(p, 1);
+    CHECK(s.rms(0.05, 0.2) < plain*0.02 && s.rms(0.05, 0.2, true) > plain*0.9 && s.rms(0.3, 0.45, true) < plain*0.02, "WT pan");
+    p = base; in = &p.instrument[0];
+    in->filter_enable = true; in->cutoff = 0.5f;
+    in->envelope[2].enable = 1; in->envelope[2].loop = 3; in->lfo[2].shape = 48; in->lfo[2].speed = 8; in->lfo[2].amount = 0.5f;
+    s = play_note(p, 1);
+    CHECK(s.rms(0.05, 0.2) > plain*0.8 && s.rms(0.35, 0.45) < plain*0.1, "WT cutoff %.4f %.4f", s.rms(0.05, 0.2), s.rms(0.35, 0.45));
+
+    // fine tune envelope: +100 cents once the attack is over
+    p = base; in = &p.instrument[0];
+    int before = play_note(p, 2).crossings(0.5, 2);
+    in->envelope[5].enable = 1; in->envelope[5].amount = 1;
+    int after = play_note(p, 2).crossings(0.5, 2);
+    CHECK(std::fabs((double)after/before - std::pow(2, 1/12.0)) < 0.004, "fine tune %d -> %d", before, after);
+
+    // grain position and length: the ramp's value tells where the grain is
+    p = base; in = &p.instrument[0];
+    in->source_path = to_utf8(ramp); in->play_mode = 7; in->grain_length = 441; in->grain_position = 13107; in->grain_shape = 0; in->grain_type = 0;
+    double low = play_note(p, 0.5).rms(0.1, 0.4);
+    in->envelope[4].enable = 1; in->envelope[4].amount = 0.5f;
+    double high = play_note(p, 0.5).rms(0.1, 0.4);
+    CHECK(std::fabs(low-0.18) < 0.01 && std::fabs(high-0.63) < 0.01, "grain position %.3f -> %.3f", low, high);
+    in->envelope[4].enable = 0; in->grain_position = 32768;
+    auto spread = [&]() { Sound x = play_note(p, 0.9); auto r = std::minmax_element(x.l.begin()+4410, x.l.end()); return *r.second-*r.first; };
+    float narrow = spread();
+    in->envelope[3].enable = 1; in->envelope[3].amount = 0.5f;   // wavetable position bit: no effect on grains
+    CHECK(std::fabs(spread()-narrow) < 0.001, "wavetable bit moved the grain length");
+    in->envelope[3].enable = 2;
+    CHECK(narrow < 0.02 && spread() > 0.3, "grain length %.3f -> %.3f", narrow, spread());
+
+    // saving a loaded project keeps envelope changes and every other byte
+    std::wstring src = dir + L"\\engine_src", dst = dir + L"\\engine_dst", stems = dir + L"\\engine_stems";
+    auto cleanup = [&]() {
+        for (const std::wstring &d : {src, dst, stems}) {
+            for (const wchar_t *sub : {L"\\instruments", L"\\patterns", L"\\samples", L""}) {
+                for (const std::wstring &f : dir_list(d + sub + L"\\*", false)) DeleteFileW((d + sub + L"\\" + f).c_str());
+                RemoveDirectoryW((d + sub).c_str());
+            }
+        }
+    };
+    cleanup();
+    std::string err; LoadReport rep;
+    Project made; made.name = "engine_src";
+    CHECK(save_project_folder(src, made, err), "make project: %s", err.c_str());
+    std::vector<uint8_t> pti = make_pti(9, 372, 64);
+    for (int i = 76; i < 244; ++i) pti[16+(size_t)i] = 0;
+    putf(pti, 16+76, 1); put16(pti, 16+76+6, 25); pti[16+76+19] = 1;
+    write_bytes(src + L"\\instruments\\1 kick.pti", pti);
+    Project q;
+    CHECK(load_project_folder(src, q, rep, err) && q.instrument[0].envelope[0].attack == 25, "load: %s", err.c_str());
+    q.name = "engine_dst";
+    q.instrument[0].envelope[0].attack = 1234; q.instrument[0].envelope[2].loop = 3; q.instrument[0].lfo[2].shape = 77;
+    q.instrument[0].lfo[2].amount = 0.25f; q.instrument[0].edited = q.instrument[0].env_edited = true;
+    CHECK(save_project_folder(dst, q, err), "save: %s", err.c_str());
+    Project back;
+    CHECK(load_project_folder(dst, back, rep, err), "reload: %s", err.c_str());
+    const Instrument &b = back.instrument[0];
+    CHECK(!memcmp(b.envelope, q.instrument[0].envelope, sizeof b.envelope) && !memcmp(b.lfo, q.instrument[0].lfo, sizeof b.lfo), "envelopes lost on save");
+    std::vector<uint8_t> out = file_bytes(dst + L"\\instruments\\1 kick.pti");
+    CHECK(out.size() == pti.size(), "size %zu", out.size());
+    int other = 0;
+    for (size_t i = 0; i < out.size() && i < pti.size(); ++i) if (out[i] != pti[i] && !(i >= 92 && i < 260) && !(i >= 388 && i < 392)) other++;
+    CHECK(!other, "%d other bytes changed", other);
+    // a DAW state from before version 6 knows no envelopes: the file keeps its own
+    for (Envelope &e : q.instrument[0].envelope) e = Envelope{};
+    for (Lfo &l : q.instrument[0].lfo) l = Lfo{};
+    q.instrument[0].env_edited = false;
+    for (const wchar_t *sub : {L"\\instruments", L"\\patterns", L"\\samples", L""}) {
+        for (const std::wstring &f : dir_list(dst + sub + L"\\*", false)) DeleteFileW((dst + sub + L"\\" + f).c_str());
+        RemoveDirectoryW((dst + sub).c_str());
+    }
+    CHECK(save_project_folder(dst, q, err) && load_project_folder(dst, back, rep, err) && back.instrument[0].envelope[0].attack == 25,
+          "unknown envelopes overwrote the file");
+    q.instrument[0].edited = q.instrument[0].env_edited = true;
+    EditorPrefs prefs; Project st;
+    std::vector<uint8_t> bytes = save_state(q, prefs);
+    CHECK(load_state(st, prefs, bytes.data(), bytes.size()) && st.instrument[0].edited && st.instrument[0].env_edited, "edited flags in the state");
+
+    // stems are as loud as playback
+    Project song = base;
+    song.pat.track[0].step[0].note = 48; song.tempo = 120;
+    song.patterns.clear(); song.patterns[1] = song.pat; song.pattern = 1; song.song = {1};
+    CreateDirectoryW(stems.c_str(), nullptr);
+    CHECK(export_stems(stems, song, err), "stems: %s", err.c_str());
+    std::vector<uint8_t> w = file_bytes(stems + L"\\track_01.wav");
+    double sum = 0; int count = 0;
+    for (size_t i = 44 + 4*4410; i + 1 < w.size() && count < 30000; i += 4, ++count) {
+        double x = (int16_t)(w[i] | (w[i+1] << 8)) / 32768.0; sum += x*x;
+    }
+    double stem = count ? std::sqrt(sum/count) : 0;
+    CHECK(std::fabs(stem/plain-1) < 0.02, "stem level %.4f, playback %.4f", stem, plain);
+    cleanup();
+    DeleteFileW(sine.c_str()); DeleteFileW(ramp.c_str());
+}
+
+static void grp_screens()
+{
+    using namespace ptv;
+    // ---- instrument files like cFileManager::loadInstrumentFormFileStruct ----
+    {
+        std::vector<uint8_t> d = make_pti(9, 372, 64);
+        ce::InstrumentInfo ii;
+        std::string err;
+        CHECK(ce::read_instrument_file(d.data(), 392, d.size(), ii, err), "v9: %s", err.c_str());
+        const Instrument &i = ii.in;
+        CHECK(i.active && i.sample == "kick.wav" && i.play_mode == 1 && ii.data_offset == 392, "v9 head: %d '%s' %d %u", i.active, i.sample.c_str(), i.play_mode, ii.data_offset);
+        CHECK(i.start == 100 && i.loop1 == 200 && i.loop2 == 300 && i.end == 65535 && i.slices == 3 && i.glide == 7, "v9 points");
+        CHECK(i.cutoff == 0.5f && i.resonance == 2.15f && i.filter_type == 1 && i.filter_enable, "v9 filter");
+        CHECK(i.tune == -12 && i.fine_tune == 25 && i.volume == 50 && i.panning == 75 && i.delay_send == 40, "v9 values %d %d %d %d", i.tune, i.fine_tune, i.volume, i.panning);
+        CHECK(i.reverb_send == 60 && i.overdrive == 10 && i.bit_depth == 12, "v9 effects %d %d %d", i.reverb_send, i.overdrive, i.bit_depth);
+        std::vector<uint8_t> m = make_pti(9, 372, 0, false);   // metadata only, no CRC
+        CHECK(ce::read_instrument_file(m.data(), m.size(), m.size(), ii, err) && ii.data_offset == 388, "no CRC: %u", ii.data_offset);
+        std::vector<uint8_t> o = make_pti(4, 368, 0);            // old, 4 bytes smaller
+        CHECK(ce::read_instrument_file(o.data(), o.size(), o.size(), ii, err), "v4: %s", err.c_str());
+        CHECK(ii.in.reverb_send == 0 && ii.in.overdrive == 0 && ii.in.bit_depth == 16 &&
+                  ii.in.volume == ce::volume_1300_to_1302(ce::volume_1117_to_1118(50)),
+              "v4 recovery: %d %d %d vol %d", ii.in.reverb_send, ii.in.overdrive, ii.in.bit_depth, ii.in.volume);
+        std::vector<uint8_t> bad = make_pti(9, 300, 0);
+        CHECK(!ce::read_instrument_file(bad.data(), bad.size(), bad.size(), ii, err), "wrong size taken");
+        bad = make_pti(10, 372, 0);
+        CHECK(!ce::read_instrument_file(bad.data(), bad.size(), bad.size(), ii, err), "version 10 taken");
+        bad = make_pti(9, 372, 0);
+        bad[10] = 8;
+        CHECK(!ce::read_instrument_file(bad.data(), bad.size(), bad.size(), ii, err), "mixed version bytes taken");
+        CHECK(!ce::read_instrument_file(d.data(), 100, d.size(), ii, err), "short read taken");
+        bad = make_pti(9, 372, 0);
+        bad[0] = 'X';
+        CHECK(!ce::read_instrument_file(bad.data(), bad.size(), bad.size(), ii, err), "not TI taken");
+    }
+    // ---- texts as the CE instrument editor shows them ----
+    {
+        char b[32];
+        screens::volume_text(0, b, sizeof b);
+        CHECK(!strcmp(b, "-inf dB"), "volume 0: %s", b);
+        screens::volume_text(50, b, sizeof b);
+        CHECK(!strcmp(b, "0.00 dB"), "volume 50: %s", b);
+        screens::volume_text(100, b, sizeof b);
+        CHECK(!strcmp(b, "24.00 dB"), "volume 100: %s", b);
+        screens::send_text(100, b, sizeof b);
+        CHECK(!strcmp(b, "0.00 dB"), "send 100: %s", b);
+        screens::send_text(0, b, sizeof b);
+        CHECK(!strcmp(b, "-inf dB"), "send 0: %s", b);
+        Instrument in;
+        CHECK(!strcmp(screens::filter_name(in), "Disabled") && screens::instrument_label(2, in) == "3.", "empty instrument");
+        in.active = true; in.sample = "kick.wav"; in.filter_enable = true; in.filter_type = 2;
+        CHECK(!strcmp(screens::filter_name(in), "Band-pass") && screens::instrument_label(2, in) == "3. kick.wav", "label '%s'", screens::instrument_label(2, in).c_str());
+    }
+    // ---- a folder to browse: build\test\out\browse ----
+    std::wstring root = ptv::from_utf8(g_out) + L"\\browse";
+    {
+        // clear what an earlier run left (only this test folder)
+        SHFILEOPSTRUCTW op = {};
+        std::wstring from = root + L'\0';
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.c_str();
+        op.fFlags = FOF_NO_UI;
+        if (GetFileAttributesW(root.c_str()) != INVALID_FILE_ATTRIBUTES) SHFileOperationW(&op);
+    }
+    CreateDirectoryW(root.c_str(), nullptr);
+    for (const wchar_t *d : {L"Drums", L"zeta", L".git", L"Workspace"}) CreateDirectoryW((root + L"\\" + d).c_str(), nullptr);
+    write_bytes(root + L"\\A.WAV", make_wav(44100, 16, 1, 1000, 1, false));
+    write_bytes(root + L"\\b.wav", std::vector<uint8_t>(64, 7));
+    write_bytes(root + L"\\inst.pti", make_pti(9, 372, 16));
+    write_bytes(root + L"\\notes.txt", std::vector<uint8_t>(4, 1));
+    write_bytes(root + L"\\.hidden.wav", make_wav(44100, 16, 1, 10, 1, false));
+    write_bytes(root + L"\\hid.wav", make_wav(44100, 16, 1, 10, 1, false));
+    SetFileAttributesW((root + L"\\hid.wav").c_str(), FILE_ATTRIBUTE_HIDDEN);
+    write_bytes(root + L"\\Drums\\snare.wav", make_wav(48000, 32, 2, 480, 3, true));
+    {
+        screens::Browser b;
+        screens::browse(b, root + L"\\");
+        std::string all;
+        for (const screens::Entry &e : b.items) all += screens::entry_text(e) + "|";
+        CHECK(all == "/..|/Drums|/zeta|A.WAV|b.wav|inst.pti|", "list: %s", all.c_str());
+        CHECK(b.dir == root, "trailing backslash kept");
+        b.sel = 1;
+        CHECK(screens::browse_enter(b) && b.dir == root + L"\\Drums" && b.items.size() == 2 &&
+                  screens::entry_text(b.items[1]) == "snare.wav", "into Drums: %zu", b.items.size());
+        b.sel = 0;
+        CHECK(screens::browse_enter(b) && b.dir == root && b.sel == 1, "/.. back: sel %d", b.sel);
+        b.sel = 3;
+        CHECK(!screens::browse_enter(b) && b.dir == root, "Enter on a file");
+        CHECK(screens::entry_path(b, b.items[3]) == root + L"\\A.WAV", "path");
+        screens::browse(b, L"C:\\");
+        CHECK(b.dir == L"C:\\" && !b.items.empty() && b.items[0].up, "C: root");
+        screens::browse_up(b);
+        CHECK(b.dir.empty() && b.sel >= 0 && b.sel < (int)b.items.size() && screens::entry_text(b.items[b.sel]) == "C:",
+              "drive list: %zu, sel %d", b.items.size(), b.sel);
+        CHECK(screens::browse_enter(b) && b.dir == L"C:\\", "into C:");
+        screens::browse(b, root + L"\\missing");
+        CHECK(b.items.size() == 1 && b.items[0].up, "missing folder: %zu", b.items.size());
+    }
+    // ---- WAV facts ----
+    {
+        screens::WavInfo w = screens::read_wav_info(root + L"\\A.WAV");
+        CHECK(w.ok && w.rate == 44100 && w.bits == 16 && w.channels == 1 && w.frames == 1000 && w.format == 1, "A.WAV: %d %d %d %u", w.rate, w.bits, w.channels, w.frames);
+        w = screens::read_wav_info(root + L"\\Drums\\snare.wav");
+        CHECK(w.ok && w.rate == 48000 && w.bits == 32 && w.channels == 2 && w.frames == 480 && w.format == 3, "extensible: %d %d %d %u fmt %d", w.rate, w.bits, w.channels, w.frames, w.format);
+        CHECK(!screens::read_wav_info(root + L"\\b.wav").ok, "junk read as WAV");
+        std::vector<std::string> fi = screens::file_info(root + L"\\A.WAV");
+        CHECK(fi.size() == 5 && fi[0] == "A.WAV" && fi[1] == "WAV, 44100 Hz" && fi[2] == "16 bit, mono" && fi[3] == "0.02 s" && fi[4] == "1000 samples",
+              "info: %s / %s / %s", fi.size() > 1 ? fi[1].c_str() : "", fi.size() > 2 ? fi[2].c_str() : "", fi.size() > 3 ? fi[3].c_str() : "");
+        fi = screens::file_info(root + L"\\inst.pti");
+        CHECK(fi.size() == 4 && fi[1] == "Tracker instrument" && fi[2] == "Sample: kick.wav" && fi[3] == "Mode: Forward loop", "pti info");
+    }
+
+    // ---- the screens in the plugin window ----
+    Inst in = open_inst();
+    if (!in.comp || !in.ctrl) { CHECK(false, "no instance"); return; }
+    start_inst(in);
+    Steinberg_IPlugView *v = in.ctrl->lpVtbl->createView(in.ctrl, "editor");
+    HWND parent = CreateWindowExW(0, L"STATIC", L"host", WS_POPUP, 0, 0, 2000, 1300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    v->lpVtbl->attached(v, parent, "HWND");
+    HWND child = GetWindow(parent, GW_CHILD);
+    const int W = 1600, H = 900;
+    view_size(v, W, H);
+    PtvstTestInfo *ti = g_info();
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->screen == 0, "start screen %d", ti->screen);
+    // F2: Instrument Parameters of an empty slot, as the Tracker shows it
+    CHECK(v->lpVtbl->onKeyDown(v, 0, 41, 0) == Steinberg_kResultTrue, "F2 refused");
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->screen == 1 && ti->params_page == 0 && ti->params_col == 0, "F2: screen %d page %d", ti->screen, ti->params_page);
+    const char *names1[8] = {"Volume", "Panning", "Tune", "Finetune", "Filter Type", "Cutoff", "Resonance", "More"};
+    const char *values1[8] = {"-inf dB", "-50", "0", "0", "Disabled", "0", "0", ""};
+    for (int i = 0; i < 8; i++)
+        CHECK(!strcmp(ti->param_name[i], names1[i]) && !strcmp(ti->param_value[i], values1[i]), "page 1 col %d: '%s' '%s'", i, ti->param_name[i], ti->param_value[i]);
+    CHECK(ti->param_col[0][0] == 0 && ti->param_col[7][2] == W && ti->param_col[1][0] == W / 8, "columns %d %d %d", ti->param_col[0][0], ti->param_col[7][2], ti->param_col[1][0]);
+    save_bmp(child, W, H, "editor_params.bmp");
+    key(child, VK_RIGHT);
+    key(child, VK_RIGHT);
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->params_col == 2, "Right twice: col %d", ti->params_col);
+    // the chosen column has the red frame
+    CHECK(pixel_at(child, W, H, ti->param_col[2][0] + 1, (ti->param_col[2][1] + ti->param_col[2][3]) / 2) == 0xcd1818, "no red frame");
+    click_rect(child, ti->param_col[7]);   // More
+    pixel_at(child, W, H, 0, 0);
+    const char *names2[8] = {"Overdrive", "Bit depth", "Reverb send", "Delay send", "Instrument", "", "Save .pti", "Back"};
+    CHECK(ti->params_page == 1 && ti->params_col == 7, "More: page %d col %d", ti->params_page, ti->params_col);
+    for (int i = 0; i < 8; i++) CHECK(!strcmp(ti->param_name[i], names2[i]), "page 2 col %d: '%s'", i, ti->param_name[i]);
+    CHECK(!strcmp(ti->param_value[2], "-inf dB") && !strcmp(ti->param_value[4], "MIDI Mapping"), "page 2 values");
+    save_bmp(child, W, H, "editor_effects.bmp");
+    key(child, VK_RETURN);                   // on Back: page 1 again
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->params_page == 0, "Enter on Back: page %d", ti->params_page);
+    v->lpVtbl->onKeyDown(v, 0, 14, 4);       // Ctrl+Down: next instrument
+    key(child, VK_NEXT);
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->cur_instr == 2, "Ctrl+Down, PgDn: instrument %d", ti->cur_instr);
+    v->lpVtbl->onKeyDown(v, 0, 12, 4);
+    key(child, VK_PRIOR);
+    key(child, VK_PRIOR);
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->cur_instr == 0, "back to the first instrument: %d", ti->cur_instr);
+
+    // F3: Sample Loader in the test folder
+    wcsncpy(ti->loader_dir, root.c_str(), 259);
+    CHECK(v->lpVtbl->onKeyDown(v, 0, 42, 0) == Steinberg_kResultTrue, "F3 refused");
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->screen == 2 && ti->browse_count == 6 && !strcmp(ti->browse_item[1], "/Drums") && !strcmp(ti->browse_item[3], "A.WAV"),
+          "loader: screen %d, %d entries, '%s'", ti->screen, ti->browse_count, ti->browse_item[1]);
+    CHECK(!strcmp(ti->loader_info[0], "/..") && !strcmp(ti->loader_info[1], "One folder up"), "info of /..: '%s'", ti->loader_info[0]);
+    for (int i = 0; i < 3; i++) key(child, VK_DOWN);
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->browse_sel == 3 && !strcmp(ti->loader_info[1], "WAV, 44100 Hz") && !strcmp(ti->loader_info[2], "16 bit, mono"), "A.WAV chosen: %d '%s'", ti->browse_sel, ti->loader_info[1]);
+    save_bmp(child, W, H, "editor_loader.bmp");
+    key(child, VK_UP);
+    key(child, VK_UP);
+    key(child, VK_RETURN);                   // into /Drums
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->browse_count == 2 && !strcmp(ti->browse_item[1], "snare.wav") && strstr(ti->browse_dir, "\\Drums"), "Drums: %d '%s'", ti->browse_count, ti->browse_dir);
+    key(child, VK_BACK);
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->browse_count == 6 && ti->browse_sel == 1, "Backspace: %d sel %d", ti->browse_count, ti->browse_sel);
+    // double click on /zeta (row 2) goes in
+    int ry = ti->list_y + 2 * ti->list_row_h + ti->list_row_h / 2;
+    SendMessageW(child, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(ti->files_rect[0] + 30, ry));
+    pixel_at(child, W, H, 0, 0);
+    CHECK(strstr(ti->browse_dir, "\\zeta") && ti->browse_count == 1, "double click: '%s'", ti->browse_dir);
+    // the footer button Enter on "/.."
+    click_rect(child, ti->footer_rect[0]);
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->browse_count == 6 && ti->browse_sel == 2, "Enter button: %d sel %d", ti->browse_count, ti->browse_sel);
+    // instrument list: Right gives it the focus, a click chooses
+    key(child, VK_RIGHT);
+    key(child, VK_DOWN);
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->loader_focus == 1 && ti->cur_instr == 1, "instrument list: focus %d instr %d", ti->loader_focus, ti->cur_instr);
+    SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ti->instrs_rect[0] + 30, ti->list_y + 5 * ti->list_row_h + 3));
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->cur_instr == 5, "click on row 5: %d", ti->cur_instr);
+    // the wheel over the file list moves its selection (the window is at 0,0 of the screen)
+    SendMessageW(child, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(short)(-WHEEL_DELTA)), MAKELPARAM(ti->files_rect[0] + 30, ti->list_y + 4));
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->loader_focus == 0 && ti->browse_sel == 3, "wheel: focus %d sel %d", ti->loader_focus, ti->browse_sel);
+    // VIEW menu: back to the pattern
+    click_rect(child, ti->mbar[2]);
+    pixel_at(child, W, H, 0, 0);
+    int e_pat = menu_entry(ti, "Pattern"), e_ld = menu_entry(ti, "Sample Loader");
+    CHECK(ti->menu_open == 2 && e_pat >= 0 && e_ld >= 0 && (ti->menu_item_flags[e_ld] & 2) && !(ti->menu_item_flags[e_pat] & 2), "VIEW menu");
+    if (e_pat >= 0) click_rect(child, ti->menu_item[e_pat]);
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->screen == 0, "Pattern from the menu: %d", ti->screen);
+    CHECK(v->lpVtbl->onKeyDown(v, 0, 42, 0) == Steinberg_kResultTrue, "F3 again");
+    pixel_at(child, W, H, 0, 0);
+    CHECK(ti->screen == 2 && ti->browse_count == 6 && ti->browse_sel == 3, "the loader keeps its folder: %d sel %d", ti->browse_count, ti->browse_sel);
+    v->lpVtbl->onKeyDown(v, 0, 40, 0);
+
+    // with a real project: the values of its instruments
+    char envdir[MAX_PATH] = {};
+    GetEnvironmentVariableA("PTVST_TEST_PROJECTS", envdir, MAX_PATH);
+    std::wstring dir = ptv::from_utf8(envdir) + L"\\Isobutane - Fifuci";
+    Project pr;
+    LoadReport rep;
+    std::string err;
+    if (envdir[0] && load_project_folder(dir, pr, rep, err)) {
+        wcsncpy(ti->open_dir, dir.c_str(), 259);
+        v->lpVtbl->onKeyDown(v, 'o', 0, 4);
+        int first = -1;
+        for (int i = 0; i < kInstruments && first < 0; i++) if (pr.instrument[i].active) first = i;
+        CHECK(first >= 0, "no active instrument");
+        v->lpVtbl->onKeyDown(v, 0, 41, 0);
+        for (int i = 0; i < kInstruments; i++) v->lpVtbl->onKeyDown(v, 0, 12, 4);   // Ctrl+Up to the first
+        for (int i = 0; i < first; i++) v->lpVtbl->onKeyDown(v, 0, 14, 4);
+        pixel_at(child, W, H, 0, 0);
+        if (first >= 0) {
+            const Instrument &is = pr.instrument[first];
+            char vol[32], pan[16];
+            screens::volume_text(is.volume, vol, sizeof vol);
+            snprintf(pan, sizeof pan, "%d", is.panning - 50);
+            CHECK(ti->cur_instr == first && !strcmp(ti->param_value[0], vol) && !strcmp(ti->param_value[1], pan) &&
+                      !strcmp(ti->param_value[4], screens::filter_name(is)),
+                  "instrument %d: '%s' '%s' '%s'", first + 1, ti->param_value[0], ti->param_value[1], ti->param_value[4]);
+            printf("  instrument %d '%s': %s, pan %s, tune %d, fine %d, %s, cutoff %s, reso %s\n", first + 1, is.sample.c_str(),
+                   ti->param_value[0], ti->param_value[1], is.tune, is.fine_tune, ti->param_value[4], ti->param_value[5], ti->param_value[6]);
+        }
+        // instrument 5 as the emulator shows it with this project (PT-Emulator, CE 1.2.0b)
+        for (int i = 0; i < kInstruments; i++) v->lpVtbl->onKeyDown(v, 0, 12, 4);
+        for (int i = 0; i < 4; i++) v->lpVtbl->onKeyDown(v, 0, 14, 4);
+        pixel_at(child, W, H, 0, 0);
+        CHECK(pr.instrument[4].sample == "tapeloop3" && pr.instrument[0].sample == "101 bass1", "names '%s' '%s'", pr.instrument[4].sample.c_str(), pr.instrument[0].sample.c_str());
+        const char *emu1[7] = {"-2.40 dB", "0", "0", "0", "Disabled", "100", "0"};
+        for (int i = 0; i < 7; i++) CHECK(!strcmp(ti->param_value[i], emu1[i]), "instrument 5 col %d: '%s', emulator '%s'", i, ti->param_value[i], emu1[i]);
+        save_bmp(child, W, H, "editor_params_project.bmp");
+        v->lpVtbl->onKeyDown(v, 0, 41, 0);     // F2 again: page 2
+        pixel_at(child, W, H, 0, 0);
+        const char *emu2[4] = {"0", "16", "-12.40 dB", "-inf dB"};
+        for (int i = 0; i < 4; i++) CHECK(!strcmp(ti->param_value[i], emu2[i]), "instrument 5 effects col %d: '%s', emulator '%s'", i, ti->param_value[i], emu2[i]);
+        save_bmp(child, W, H, "editor_effects_project.bmp");
+        v->lpVtbl->onKeyDown(v, 0, 42, 0);
+        pixel_at(child, W, H, 0, 0);
+        save_bmp(child, W, H, "editor_loader_project.bmp");
+        v->lpVtbl->onKeyDown(v, 0, 40, 0);
+    } else {
+        printf("  (no sample projects: instrument values not compared)\n");
+    }
+
+    v->lpVtbl->removed(v);
+    v->lpVtbl->release(v);
+    DestroyWindow(parent);
+    stop_inst(in);
+    close_inst(in);
+}
+
+// ---------------- the Tracker link (src/tracker_link.cpp, compiled into this program) ----------------
+// Its log lines land here instead of ptvst.log.
+static std::string g_link_log;
+namespace ptv {
+void logf(const char *tag, const char *fmt, ...)
+{
+    char b[600];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(b, sizeof b, fmt, a);
+    va_end(a);
+    g_link_log += std::string(tag) + ": " + b + "\n";
+}
+} // namespace ptv
+
+// A Tracker with the VST firmware as the link sees it: its ports, its answers, its drive. Each change
+// of mode or drive makes it sign on anew: its ports are gone for 2 s, the old handles are dead.
+struct FakeTracker : ptv::link::Backend {
+    uint32_t now = 1000;
+    bool vst = false, storage = false, card = true, present = true, busy = false;
+    uint32_t back_at = 0;
+    bool dead = false;                 // handles from before the last sign-on
+    bool in_open = false, out_open = false, in_use = false;
+    void (*recv)(uint32_t) = nullptr;
+    std::vector<uint32_t> shorts;      // short messages to the Tracker (pad lights)
+    std::vector<int> commands;         // commands it got
+    bool lock_fails = false, locked = false, closed_while_locked = false, autoplay = false;
+    int locks = 0, releases = 0;
+
+    bool gone() const { return !present || (int32_t)(now - back_at) < 0; }
+    int flags() const { return (vst ? 1 : 0) | (storage ? 2 : 0) | (card ? 4 : 0); }
+    std::vector<std::string> inputs() override
+    {
+        std::vector<std::string> v = {"Some Keyboard"};
+        if (!gone()) v.push_back(vst ? "Tracker VST" : "Tracker");
+        return v;
+    }
+    std::vector<std::string> outputs() override
+    {
+        std::vector<std::string> v = {"Microsoft GS Wavetable Synth"};
+        if (!gone()) v.push_back(vst ? "Tracker VST" : "Tracker");
+        return v;
+    }
+    bool open_input(int i, void (*r)(uint32_t), std::string &err) override
+    {
+        if (in_use || gone() || i != 1) { err = "already open in another program"; return false; }
+        in_open = true;
+        dead = false;
+        recv = r;
+        return true;
+    }
+    void close_input() override { in_open = false; }
+    bool open_output(int i, std::string &err) override
+    {
+        if (in_use || gone() || i != 1) { err = "already open in another program"; return false; }
+        out_open = true;
+        dead = false;
+        return true;
+    }
+    void close_output() override { out_open = false; }
+    bool alive() const { return out_open && !dead && !gone(); }
+    bool send_short(uint32_t m) override
+    {
+        if (!alive()) return false;
+        shorts.push_back(m);
+        return true;
+    }
+    bool send_sysex(const uint8_t *d, size_t n) override
+    {
+        if (!alive()) return false;
+        if (n == 6 && !memcmp(d, ptv::link::kSysExHeader, 4) && d[5] == 0xF7) command(d[4]);
+        return true;
+    }
+    void command(int cmd)
+    {
+        commands.push_back(cmd);
+        int status = 0;
+        bool anew = false;
+        switch (cmd) {
+        case 1: if (busy) status = 1; else if (!vst) { vst = true; anew = true; } break;
+        case 2: if (vst) { vst = storage = false; anew = true; } break;
+        case 3: if (!vst) status = 5; else if (!card) status = 4; else if (!storage) { storage = true; anew = true; } break;
+        case 4: if (!vst) status = 5; else if (storage) { closed_while_locked = locked; storage = false; anew = true; } break;
+        case 5: break;
+        default: return;
+        }
+        if (in_open && recv) {     // answers only reach an open input
+            recv(0xBF | (uint32_t)(0x60 + cmd) << 8 | (uint32_t)(status << 3 | flags()) << 16);
+            if (cmd == 5) recv(0xBF | 0x6Fu << 8 | 1u << 16);
+        }
+        if (anew) sign_on_anew(2000);
+    }
+    void sign_on_anew(uint32_t ms)
+    {
+        back_at = now + ms;
+        dead = true;
+    }
+    wchar_t find_drive() override { return storage && !gone() ? L'T' : 0; }
+    bool lock_drive(wchar_t, std::string &err) override
+    {
+        locks++;
+        if (lock_fails) { err = "an Explorer window"; return false; }
+        locked = true;
+        return true;
+    }
+    void release_drive() override
+    {
+        if (locked) releases++;
+        locked = false;
+    }
+    uint32_t now_ms() override { return now; }
+    void hold_autoplay(bool h) override { autoplay = h; }
+    void control(uint32_t status, uint32_t d1, uint32_t d2)
+    {
+        if (in_open && !dead && !gone() && recv) recv(status | d1 << 8 | d2 << 16);
+    }
+    bool sent(uint32_t m) const
+    {
+        for (uint32_t s : shorts) if (s == m) return true;
+        return false;
+    }
+};
+
+static void run_link(FakeTracker &t, int ms)
+{
+    for (int i = 0; i < ms; i += 20) {
+        t.now += 20;
+        ptv::link::step();
+    }
+}
+
+static void grp_link()
+{
+    using namespace ptv::link;
+    FakeTracker t;
+    set_backend(&t);
+    acquire();
+    run_link(t, 600);
+    Status s = status();
+    CHECK(s.port == Port::kNormal && !s.open && s.flags == -1, "normal Tracker: port %d open %d flags %d", (int)s.port, s.open, s.flags);
+    CHECK(t.commands.empty() && !t.out_open, "the normal port must stay free for the DAW");
+
+    // VST mode on through the normal port, which is closed again at once
+    request(Request::kVstOn);
+    run_link(t, 40);
+    CHECK(t.commands == std::vector<int>({1}) && !t.out_open && status().waiting, "VST on: commands %zu, out open %d", t.commands.size(), t.out_open);
+    run_link(t, 3000);
+    s = status();
+    CHECK(s.port == Port::kVst && s.open && s.flags == 5 && !s.waiting && s.message.empty(),
+          "VST mode: port %d open %d flags %d waiting %d '%s'", (int)s.port, s.open, s.flags, s.waiting, s.message.c_str());
+    CHECK(t.commands.size() == 2 && t.commands[1] == 5, "state asked after the port came");
+
+    // the controls arrive as events
+    t.control(0x90, 26, 127);
+    t.control(0x80, 26, 64);
+    t.control(0x91, 47, 127);
+    t.control(0x91, 3, 0);        // note on with velocity 0 = released
+    t.control(0xB2, 1, 64 + 12);
+    t.control(0xB2, 1, 64 - 8);
+    t.control(0xB5, 1, 70);       // other channels are not the Tracker's controls
+    run_link(t, 40);
+    Event e[8];
+    int n = 0;
+    while (n < 8 && next_event(e[n])) n++;
+    CHECK(n == 6, "%d events", n);
+    if (n == 6) {
+        CHECK(e[0].kind == Event::kButton && e[0].index == 26 && e[0].pressed && e[1].kind == Event::kButton && !e[1].pressed,
+              "button events");
+        CHECK(e[2].kind == Event::kPad && e[2].index == 47 && e[2].pressed && e[3].kind == Event::kPad && !e[3].pressed,
+              "pad events");
+        CHECK(e[4].kind == Event::kEncoder && e[4].counts == 12 && e[5].counts == -8, "encoder %d %d", e[4].counts, e[5].counts);
+    }
+
+    // pad lights: note on channel 2, velocity = brightness; off = note off; nothing twice
+    set_pad_light(5, 31);
+    set_pad_light(47, 10);
+    set_pad_light(6, 99);         // more than 31 is 31
+    run_link(t, 40);
+    CHECK(t.sent(0x1F0591) && t.sent(0x0A2F91) && t.sent(0x1F0691), "pad lights not sent (%zu messages)", t.shorts.size());
+    size_t before = t.shorts.size();
+    set_pad_light(5, 31);
+    run_link(t, 40);
+    CHECK(t.shorts.size() == before, "same light sent again");
+    set_pad_light(5, 0);
+    run_link(t, 40);
+    CHECK(t.sent(0x000581), "pad light off");
+    pads_off();
+    run_link(t, 40);
+    CHECK(t.sent(0x007BB1), "all pad lights off");
+    set_pad_light(3, 20);
+    run_link(t, 40);
+
+    // the card as a drive: AutoPlay held back from the request on
+    t.shorts.clear();
+    request(Request::kStorageOpen);
+    run_link(t, 40);
+    CHECK(t.commands.back() == 3 && t.autoplay && status().waiting, "storage open: command %d autoplay %d", t.commands.back(), t.autoplay);
+    run_link(t, 3500);
+    s = status();
+    CHECK(s.open && s.flags == 7 && s.drive == L'T' && !s.waiting && t.autoplay, "drive open: open %d flags %d drive %c autoplay %d",
+          s.open, s.flags, (char)s.drive, t.autoplay);
+    CHECK(t.sent(0x140391), "pad lights again after signing on anew");
+
+    // closing: Windows lets go of the drive first, and only then the Tracker takes it back
+    request(Request::kStorageClose);
+    run_link(t, 40);
+    CHECK(t.commands.back() == 4 && t.locks == 1 && t.closed_while_locked, "close: command %d locks %d locked %d", t.commands.back(), t.locks,
+          t.closed_while_locked);
+    run_link(t, 3500);
+    s = status();
+    CHECK(s.flags == 5 && s.drive == 0 && t.releases == 1 && !t.locked && !t.autoplay, "drive closed: flags %d drive %d releases %d autoplay %d",
+          s.flags, (int)s.drive, t.releases, t.autoplay);
+
+    // a drive that Windows cannot let go of stays with the computer
+    request(Request::kStorageOpen);
+    run_link(t, 3500);
+    t.lock_fails = true;
+    size_t sent_before = t.commands.size();
+    request(Request::kStorageClose);
+    run_link(t, 600);
+    s = status();
+    CHECK(t.commands.size() == sent_before && t.storage && s.flags == 7 && s.message.find("in use") != std::string::npos,
+          "lock failed: %zu commands sent, '%s'", t.commands.size() - sent_before, s.message.c_str());
+    t.lock_fails = false;
+    request(Request::kStorageClose);
+    run_link(t, 3500);
+    s = status();
+    CHECK(!t.storage && s.flags == 5 && s.message.empty(), "second try: flags %d '%s'", s.flags, s.message.c_str());
+
+    // no card: refused, the state says so
+    t.card = false;
+    request(Request::kStorageOpen);
+    run_link(t, 3500);
+    s = status();
+    CHECK(s.flags == 1 && !t.storage && s.message.find("no card") != std::string::npos && !s.waiting && !t.autoplay,
+          "no card: flags %d '%s' waiting %d", s.flags, s.message.c_str(), s.waiting);
+    t.card = true;
+
+    // VST mode off: the normal Tracker comes back
+    request(Request::kVstOff);
+    run_link(t, 3500);
+    s = status();
+    CHECK(t.commands.back() == 2 && s.port == Port::kNormal && !s.open && s.flags == -1 && !s.waiting, "VST off: port %d open %d flags %d",
+          (int)s.port, s.open, s.flags);
+
+    // the DAW holds the normal port: a clear message
+    t.in_use = true;
+    request(Request::kVstOn);
+    run_link(t, 100);
+    s = status();
+    CHECK(t.commands.back() == 2 && s.message.find("in use") != std::string::npos, "normal port in use: '%s'", s.message.c_str());
+    // VST mode from the Tracker's own menu while the DAW holds the new port: tried again later
+    t.vst = true;
+    t.sign_on_anew(500);
+    run_link(t, 1500);
+    s = status();
+    CHECK(s.port == Port::kVst && !s.open && s.message.find("in use") != std::string::npos, "VST port in use: open %d '%s'", s.open, s.message.c_str());
+    t.in_use = false;
+    run_link(t, 3500);
+    s = status();
+    CHECK(s.open && s.flags == 5 && s.message.empty(), "VST port free again: open %d flags %d '%s'", s.open, s.flags, s.message.c_str());
+
+    // unplugged
+    t.present = false;
+    run_link(t, 600);
+    s = status();
+    CHECK(s.port == Port::kNone && !s.open && !t.in_open, "unplugged: port %d open %d", (int)s.port, s.open);
+    t.present = true;
+    run_link(t, 600);
+    CHECK(status().open, "plugged in again");
+
+    release();
+    set_backend(nullptr);
+    CHECK(!t.in_open && !t.out_open && !t.autoplay, "after release: ports %d %d", t.in_open, t.out_open);
+    CHECK(g_link_log.find("Tracker VST port open") != std::string::npos && g_link_log.find("stopped") != std::string::npos,
+          "log lines missing");
+}
+
+// The plugin's own link (Windows MIDI): buttons and status. A real Tracker is never sent anything here.
+static void grp_hardware()
+{
+    Inst in = open_inst();
+    if (!in.comp || !in.ctrl) { CHECK(false, "no instance"); return; }
+    start_inst(in);
+    Steinberg_IPlugView *v = in.ctrl->lpVtbl->createView(in.ctrl, "editor");
+    HWND parent = CreateWindowExW(0, L"STATIC", L"host", WS_POPUP, 0, 0, 2000, 1300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    v->lpVtbl->attached(v, parent, "HWND");
+    HWND child = GetWindow(parent, GW_CHILD);
+    view_size(v, 1920, 1080);
+    PtvstTestInfo *ti = g_info();
+    Sleep(700);                    // the link looks for the Tracker every 500 ms
+    SendMessageW(child, WM_TIMER, 1, 0);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(!strncmp(ti->tracker_text, "Tracker: ", 9), "status bar: '%s'", ti->tracker_text);
+    CHECK(ti->hardware_menu[2] > ti->hardware_menu[0], "hardware menu missing");
+    click_rect(child, ti->hardware_menu);
+    pixel_at(child, 1920, 1080, 0, 0);
+    int drive = menu_entry(ti, "Card as drive"), vst = menu_entry(ti, "VST mode");
+    CHECK(drive >= 0 && vst >= 0, "hardware entries missing");
+    if (drive >= 0) CHECK(!(ti->menu_item_flags[drive] & 1) || strstr(ti->tracker_text, "VST mode"), "drive enabled without VST mode");
+    Sleep(100);
+    pixel_at(child, 1920, 1080, 0, 0);
+    CHECK(!strstr(ti->tracker_text, " ..."), "Drive started something: '%s'", ti->tracker_text);
+    if (strstr(ti->tracker_text, "not found")) {
+        if (vst >= 0 && (ti->menu_item_flags[vst] & 1)) click_rect(child, ti->menu_item[vst]);
+        Sleep(150);
+        SendMessageW(child, WM_TIMER, 1, 0);
+        pixel_at(child, 1920, 1080, 0, 0);
+        CHECK(strstr(ti->tracker_text, "not found") != nullptr, "VST mode without a Tracker: '%s'", ti->tracker_text);
+    } else {
+        printf("  (a Tracker is connected: \"%s\"; VST mode not clicked)\n", ti->tracker_text);
+    }
+    save_bmp(child, 1920, 1080, "editor_tracker.bmp");
+    v->lpVtbl->removed(v);
+    v->lpVtbl->release(v);
+    DestroyWindow(parent);
+    stop_inst(in);
+    close_inst(in);
+}
+
+// ---------------- ASIO host against a simulated driver ----------------
+struct FakeAsio {
+    iasio face;
+    int refs = 1, started = 0, stopped = 0, disposed = 0, type = ASIOST_Int32LSB, inputs = 2, frames = 0;
+    bool init_ok = true;
+    asio_callbacks *cb = nullptr;
+    std::vector<std::vector<uint8_t>> mem;
+};
+static FakeAsio *fake(iasio *p) { return (FakeAsio *)p; }
+static iasio_vtbl fake_asio_vtbl()
+{
+    iasio_vtbl v{};
+    v.Release = [](iasio *p) { return (uint32_t)--fake(p)->refs; };
+    v.init = [](iasio *p, void *) { return (asio_bool)fake(p)->init_ok; };
+    v.getDriverName = [](iasio *, char *n) { strcpy(n, "Fake"); };
+    v.getErrorMessage = [](iasio *, char *n) { strcpy(n, "unplugged"); };
+    v.start = [](iasio *p) { fake(p)->started++; return (asio_error)ASE_OK; };
+    v.stop = [](iasio *p) { fake(p)->stopped++; return (asio_error)ASE_OK; };
+    v.getChannels = [](iasio *p, int32_t *i, int32_t *o) { *i = fake(p)->inputs; *o = 4; return (asio_error)ASE_OK; };
+    v.getLatencies = [](iasio *, int32_t *i, int32_t *o) { *i = 64; *o = 96; return (asio_error)ASE_OK; };
+    v.getBufferSize = [](iasio *, int32_t *a, int32_t *b, int32_t *c, int32_t *g) { *a = 16; *b = 2048; *c = 256; *g = -1; return (asio_error)ASE_OK; };
+    v.getSampleRate = [](iasio *, double *r) { *r = 96000; return (asio_error)ASE_OK; };
+    v.getChannelInfo = [](iasio *p, asio_channel_info *c) { c->type = fake(p)->type; return (asio_error)ASE_OK; };
+    v.createBuffers = [](iasio *p, asio_buffer_info *b, int32_t n, int32_t size, asio_callbacks *cb) {
+        FakeAsio *f = fake(p);
+        f->cb = cb; f->frames = size; f->mem.assign((size_t)n*2, std::vector<uint8_t>((size_t)size*8));
+        for (int i = 0; i < n*2; ++i) b[i/2].buffers[i%2] = f->mem[(size_t)i].data();
+        return (asio_error)ASE_OK;
+    };
+    v.disposeBuffers = [](iasio *p) { fake(p)->disposed++; return (asio_error)ASE_OK; };
+    v.outputReady = [](iasio *) { return (asio_error)ASE_NotPresent; };
+    return v;
+}
+static double g_asio_rate;
+static float g_asio_in;
+static int g_asio_notified;
+// ---------------- Sample Editor: the effects, then both F4 screens ----------------
+static void grp_sample()
+{
+    using namespace ptv;
+    std::wstring dir(g_out.begin(), g_out.end());
+    auto rms = [](const edit::Clip &c, size_t a, size_t b, int ch = 0) {
+        double s = 0; for (size_t i = a; i < b; ++i) s += (double)c.ch[ch][i]*c.ch[ch][i];
+        return std::sqrt(s/(double)(b-a))/32768;
+    };
+    edit::Clip tone;                                   // 1 s, 441 Hz, left -12 dB, right half of it
+    tone.channels = 2;
+    for (int i = 0; i < 44100; ++i) for (int c = 0; c < 2; ++c)
+        tone.ch[c].push_back((int16_t)std::lround(8000/(c+1)*std::sin(i*2*3.14159265358979*441/44100)));
+    std::string err;
+    auto run = [&](edit::Effect e, std::vector<float> set = {}, size_t from = 0, size_t to = 44100) {
+        float v[edit::kMaxParams]{}; edit::default_params(e, v, 120, (double)(to-from)/44100);
+        for (size_t i = 0; i < set.size(); ++i) v[i] = set[i];
+        edit::Result r;
+        CHECK(edit::process(tone, from, to, e, v, r, err), "%s: %s", edit::kEffectInfo[e].name, err.c_str());
+        CHECK(r.clip.channels == 2 && r.clip.ch[0].size() == r.clip.ch[1].size() && r.to <= r.clip.frames(), "%s: shape", edit::kEffectInfo[e].name);
+        return r;
+    };
+    const double dry = rms(tone, 0, 44100);
+    for (int e = 0; e < edit::kEffects; ++e) {         // on a part: the rest stays, bit for bit
+        edit::Result r = run((edit::Effect)e, {}, 10000, 30000);
+        if (e == edit::Crop) { CHECK(r.clip.frames() == 20000 && r.clip.ch[0][0] == tone.ch[0][10000], "crop"); continue; }
+        size_t tail = 44100-30000;
+        CHECK(std::equal(tone.ch[0].begin(), tone.ch[0].begin()+10000, r.clip.ch[0].begin()) && r.clip.frames() == r.to+tail &&
+              std::equal(tone.ch[1].begin()+30000, tone.ch[1].end(), r.clip.ch[1].begin()+(ptrdiff_t)r.to), "%s touches the rest", edit::kEffectInfo[e].name);
+        CHECK(edit::map_frame((edit::Effect)e, 10000, 30000, r, 44100) == r.clip.frames(), "%s: end point", edit::kEffectInfo[e].name);
+    }
+    edit::Result r = run(edit::Normalizer, {50});
+    CHECK(*std::max_element(r.clip.ch[0].begin(), r.clip.ch[0].end()) >= 16380 && std::fabs(rms(r.clip, 0, 44100, 1)/rms(r.clip, 0, 44100)-0.5) < 0.01, "normalizer 50 %%, stereo kept");
+    CHECK(std::fabs(rms(run(edit::Amplifier, {2}).clip, 0, 44100)/dry-2) < 0.01, "amplifier x2");
+    r = run(edit::Reverse); CHECK(r.clip.ch[0].front() == tone.ch[0].back() && r.clip.ch[0].back() == tone.ch[0].front(), "reverse");
+    CHECK(rms(run(edit::Overdrive, {2, 0}).clip, 0, 44100) > dry*2.5, "overdrive");
+    r = run(edit::Delay, {0.5f, 500}); CHECK(r.clip.frames() > 44100+22050 && rms(r.clip, 45000, 60000) > dry*0.1, "delay tail");
+    r = run(edit::Bitcrusher, {16, 4410}); CHECK(r.clip.ch[0][1000] == r.clip.ch[0][1009] && r.clip.ch[0][1000] != r.clip.ch[0][1010], "bitcrusher rate");
+    CHECK(run(edit::Chorus, {4096, 4}).clip.ch[0] != tone.ch[0] && run(edit::Flanger).clip.ch[0] != tone.ch[0], "chorus, flanger");
+    double eq = rms(run(edit::Equalizer, {0, 80, 1, 12, 441, 1}).clip, 22050, 44100)/dry;
+    CHECK(eq > 3.7 && eq < 4.1, "EQ +12 at the tone: x%.2f", eq);
+    CHECK(std::fabs(rms(run(edit::Equalizer).clip, 0, 44100)/dry-1) < 0.01, "EQ flat");
+    CHECK(rms(run(edit::Limiter, {-30, 3, 300}).clip, 22050, 44100) < dry*0.4 && std::fabs(rms(run(edit::Limiter, {0, 3, 300}).clip, 0, 44100)/dry-1) < 0.01, "limiter");
+    double squeezed = 20*std::log10(rms(run(edit::Compressor, {-35, 4, 10, 50}).clip, 22050, 44100)/dry);
+    CHECK(squeezed < -11 && squeezed > -16, "compressor %.1f dB", squeezed);
+    r = run(edit::WtSmoother, {16, 256}, 0, 1024); CHECK(r.to == 16*256, "smoother");
+    r = run(edit::FadeIn); CHECK(rms(r.clip, 0, 441) < dry*0.02 && rms(r.clip, 43000, 44100) > dry*0.95, "fade in");
+    r = run(edit::FadeOut); CHECK(rms(r.clip, 43659, 44100) < dry*0.02, "fade out");
+    for (float seconds : {0.5f, 2.0f}) {               // other length, same pitch and level
+        r = run(edit::StretchNote, {seconds, 50});
+        size_t n = r.clip.frames(); int crossings = 0;
+        for (size_t i = n/4; i < n*3/4; ++i) crossings += (r.clip.ch[0][i-1] < 0) != (r.clip.ch[0][i] < 0);
+        double hz = crossings/(seconds/2)/2;
+        CHECK(std::abs((int)n-(int)(44100*seconds)) < 2 && std::fabs(hz-441) < 6 && std::fabs(rms(r.clip, n/4, n*3/4)/dry-1) < 0.05,
+              "stretch to %.1f s: %zu frames, %.1f Hz, level %.3f", seconds, n, hz, rms(r.clip, n/4, n*3/4)/dry);
+    }
+    r = run(edit::StretchBeat, {120, 4}); CHECK(std::abs((int)r.clip.frames()-22050) < 2, "4 steps at 120 BPM: %zu", r.clip.frames());
+    float none[edit::kMaxParams]{}; edit::Result unused;
+    CHECK(!edit::process(tone, 5, 5, edit::Reverse, none, unused, err) && !err.empty(), "empty selection");
+
+    // file round trip is exact; a second one too
+    std::wstring wav = dir + L"\\sample_edit.wav";
+    Project p = demo_project();
+    p.instrument[0] = Instrument{}; p.instrument[0].active = true; p.instrument[0].source_path = to_utf8(wav); p.instrument[0].sample = "tone";
+    p.instrument[0].volume = 50; p.instrument[0].panning = 50; p.instrument[0].bit_depth = 16; p.instrument[0].end = 65535;
+    edit::Clip loaded;
+    CHECK(edit::write_wav(wav, tone) && edit::load_clip(p, 0, loaded) && loaded.channels == 2 && loaded.ch[0] == tone.ch[0] && loaded.ch[1] == tone.ch[1], "WAV round trip");
+
+    {   // preview: 0.1 s, once, without instruments
+        AudioEngine a; a.prepare(44100); a.publish(p);
+        a.preview(std::make_shared<const std::vector<float>>(edit::stereo(tone, 0, 4410)));
+        a.publish(p);                                  // an edit meanwhile does not end it
+        std::vector<float> l(8820), rr(8820);
+        long long mid = -2;
+        a.begin(); for (int n = 0; n < 8820; n += 441) { a.render(&l[n], &rr[n], 441, false, 0, 120, 44100, false); if (n == 2205) mid = a.preview_position(); } a.end();
+        CHECK(l[25] == tone.ch[0][25]/32768.0f && l[4390] != 0 && l[4420] == 0 && mid == 2646 && a.preview_position() == -1, "preview %lld", mid);
+    }
+    {   // saving: play settings arrive, and a .pti of the slot does not win over the edited sample
+        SYSTEMTIME now; GetLocalTime(&now);
+        std::wstring folder = dir + L"\\edit_" + std::to_wstring(GetTickCount64());
+        Project q = p; q.name = "edit"; q.pattern = 1;
+        CHECK(save_project_folder(folder, q, err), "save: %s", err.c_str());
+        q.folder = to_utf8(folder);
+        write_bytes(folder + L"\\instruments\\1 old.pti", make_pti(9, 372, 0));
+        q.instrument[0].play_mode = 4; q.instrument[0].slices = 2; q.instrument[0].slice_points[1] = 30000; q.instrument[0].selected_slice = 1;
+        q.instrument[0].edited = q.instrument[0].playback_edited = true;
+        CHECK(save_project_folder(folder, q, err), "save again: %s", err.c_str());
+        Project back; LoadReport rep;
+        CHECK(load_project_folder(folder, back, rep, err) && back.instrument[0].play_mode == 4 && back.instrument[0].slices == 2 &&
+              back.instrument[0].slice_points[1] == 30000 && back.instrument[0].selected_slice == 1, "edited instrument after loading: mode %d, %d slices", back.instrument[0].play_mode, back.instrument[0].slices);
+        CHECK(GetFileAttributesW((folder + L"\\instruments\\1 old.pti.old").c_str()) != INVALID_FILE_ATTRIBUTES, "old instrument kept");
+        back.instrument[0].play_mode = 7; back.instrument[0].grain_length = 5000; back.instrument[0].edited = back.instrument[0].playback_edited = true;
+        Project last;                                  // the same without a new sample
+        CHECK(save_project_folder(folder, back, err) && load_project_folder(folder, last, rep, err) && last.instrument[0].play_mode == 7 && last.instrument[0].grain_length == 5000, "play mode saved");
+        std::vector<uint8_t> bytes = save_state(back, EditorPrefs{}); EditorPrefs prefs;
+        CHECK(load_state(last, prefs, bytes.data(), bytes.size()) && last.instrument[0].playback_edited, "flag in the state");
+    }
+
+    // ---- the screens ----
+    Inst in = open_inst();
+    if (!in.comp || !in.ctrl) { CHECK(false, "no instance"); return; }
+    Stream initial = make_stream(save_state(p, EditorPrefs{}));
+    in.comp->lpVtbl->setState(in.comp, IBS(initial));
+    start_inst(in);
+    auto *v = in.ctrl->lpVtbl->createView(in.ctrl, "editor");
+    HWND parent = CreateWindowExW(0, L"STATIC", L"host", WS_POPUP, 0, 0, 2000, 1300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(v && v->lpVtbl->attached(v, parent, "HWND") == OK, "sample editor window");
+    HWND child = GetWindow(parent, GW_CHILD);
+    int w = 1520, h = 820;
+    view_size(v, w, h);
+    PtvstTestInfo *ti = g_info();
+    using namespace ptv::tools;
+    auto state = [&]() {
+        Stream s = make_stream(); in.comp->lpVtbl->getState(in.comp, IBS(s));
+        Project q; EditorPrefs e; load_state(q, e, s.d.data(), s.d.size()); return q.instrument[0];
+    };
+    auto paint = [&]() { pixel_at(child, w, h, 0, 0); };
+    static const int nowhere[4]{};
+    auto has = [&](int kind) -> const int * { paint(); for (int i = 0; i < ti->tool_count; ++i) if (ti->tool_kind[i] == kind) return ti->tool_rect[i]; return nullptr; };
+    auto field = [&](int kind) { const int *f = has(kind); CHECK(f, "field %d missing", kind); return f ? f : nowhere; };
+    auto mouse = [&](UINT msg, int x, int y) { SendMessageW(child, msg, msg == WM_LBUTTONUP ? 0 : MK_LBUTTON, MAKELPARAM(x, y)); };
+    auto click = [&](int kind) { const int *f = field(kind); mouse(WM_LBUTTONDOWN, (f[0]+f[2])/2, (f[1]+f[3])/2); mouse(WM_LBUTTONUP, (f[0]+f[2])/2, (f[1]+f[3])/2); paint(); };
+    auto drag = [&](int kind, double a, double b) {
+        const int *f = field(kind); int y = (f[1]+f[3])/2, x0 = f[0]+(int)((f[2]-f[0])*a), x1 = f[0]+(int)((f[2]-f[0])*b);
+        mouse(WM_LBUTTONDOWN, x0, y); mouse(WM_MOUSEMOVE, x1, y); mouse(WM_LBUTTONUP, x1, y); paint();
+    };
+    auto wheel = [&](int kind, int notches) {
+        const int *f = field(kind); POINT q = {(f[0]+f[2])/2, (f[1]+f[3])/2}; ClientToScreen(child, &q);
+        SendMessageW(child, WM_MOUSEWHEEL, MAKEWPARAM(0, notches*WHEEL_DELTA), MAKELPARAM(q.x, q.y)); paint();
+    };
+    auto clip = [&]() { Project q; q.instrument[0] = state(); edit::Clip c; edit::load_clip(q, 0, c); return c; };
+    auto f4 = [&]() { v->lpVtbl->onKeyDown(v, 0, 43, 0); paint(); };
+
+    f4();
+    CHECK(ti->screen == 5 && ti->tool_count == 9, "sample editor: screen %d, %d fields", ti->screen, ti->tool_count);
+    drag(SeWave, 0.25, 0.75);
+    save_bmp(child, w, h, "sample_editor.bmp");
+    wheel(SeEffect, -1);                               // Normalizer -> Crop
+    click(SeSelect);
+    size_t cropped = clip().frames();
+    CHECK(std::abs((int)cropped-22050) < 150, "crop to the selection: %zu", cropped);
+    CHECK(state().source_path != p.instrument[0].source_path && state().end == 65535, "a new file is used");
+    CHECK(edit::load_clip(p, 0, loaded) && loaded.frames() == 44100, "the original file is untouched");
+    wheel(SeEffect, 1);                                // Normalizer
+    click(SeSelect);
+    CHECK(has(SeApply) && !has(SeWave), "parameter page");
+    wheel(SeParam, -50);
+    click(SePreview);
+    save_bmp(child, w, h, "sample_params.bmp");
+    click(SeApply);
+    { edit::Clip c = clip(); int peak = *std::max_element(c.ch[0].begin(), c.ch[0].end()); CHECK(std::abs(peak-16383) < 40, "normalized to 50 %%: %d", peak); }
+    click(SeUndo); CHECK(clip().frames() == cropped && rms(clip(), 0, 20000) < dry*1.02, "undo the normalizer");
+    click(SeUndo); CHECK(state().source_path == p.instrument[0].source_path, "undo the crop");
+    click(SeUndo); CHECK(state().source_path == p.instrument[0].source_path, "nothing left to undo");
+    wheel(SeZoom, 5); wheel(SeStart, 3); wheel(SeEnd, -3);
+    save_bmp(child, w, h, "sample_zoom.bmp");
+    click(SeMore); CHECK(has(SeLoad) && has(SeExport) && !has(SeUndo), "second page");
+    click(SeLoad); click(SeMore);                      // tests open no dialogs
+    wheel(SeEffect, -9); click(SeSelect);              // Equalizer: nine parameters on three pages
+    CHECK(has(SeMore) != nullptr, "more parameters"); click(SeMore); click(SeMore);
+    { int n = 0; for (int i = 0; i < ti->tool_count; ++i) n += ti->tool_kind[i] == SeParam; CHECK(n == 1, "last page has %d", n); }
+    key(child, VK_BACK); CHECK(has(SeWave) != nullptr, "Backspace leaves the parameters");
+
+    f4();
+    CHECK(ti->screen == 10 && has(PbStart) && !has(PbLoop1), "F4 F4: playback, screen %d", ti->screen); wheel(PbZoom, -30);   // the zoom is shared by both screens
+    wheel(PbMode, -1);
+    CHECK(state().play_mode == 1 && state().loop1 == 0 && state().loop2 == 65535 && has(PbLoop1), "forward loop");
+    drag(PbWave, 0.02, 0.0);                           // the loop start lies on the start: both can be reached
+    drag(PbWave, 0.98, 0.8);
+    CHECK(state().end == 65535 || std::abs(state().end-52428) < 200, "end %d", state().end);
+    wheel(PbLoop2, -200); wheel(PbLoop1, 100); wheel(PbEnd, -50); wheel(PbStart, 50);
+    { Instrument i = state(); CHECK(i.start > 0 && i.start <= i.loop1 && i.loop1 < i.loop2 && i.loop2 <= i.end && i.end < 65535, "points %d %d %d %d", i.start, i.loop1, i.loop2, i.end); }
+    int before = state().loop2; drag(PbWave, before/65535.0, before/65535.0-0.05);
+    CHECK(std::abs(state().loop2-(before-3277)) < 200, "loop end dragged: %d -> %d", before, state().loop2);
+    save_bmp(child, w, h, "playback_loop.bmp");
+    click(PbPreview);
+    wheel(PbMode, -3);                                 // Slice
+    click(PbMore); wheel(PbCount, -4); click(PbEvenly);
+    CHECK(state().play_mode == 4 && state().slices == 4 && std::abs(state().slice_points[1]-16384) < 2, "4 slices: %d", state().slices);
+    click(PbThru); CHECK(state().slice_play_through, "play thru");
+    click(PbMore); wheel(PbSlice, 1); click(PbAdd);
+    CHECK(state().slices == 5 && state().selected_slice == 2 && std::abs(state().slice_points[2]-24576) < 2, "slice added at %d", state().slice_points[2]);
+    drag(PbWave, 0.374, 0.42); CHECK(std::abs(state().slice_points[2]-27525) < 200, "slice dragged: %d", state().slice_points[2]);
+    save_bmp(child, w, h, "playback_slices.bmp");
+    click(PbRemove); CHECK(state().slices == 4 && std::abs(state().slice_points[2]-32768) < 2, "slice removed");
+    wheel(PbMode, -2); wheel(PbPosition, 5);
+    CHECK(state().play_mode == 6 && state().wavetable_size == 2048 && state().wavetable_window == 5, "wavetable window %u", (unsigned)state().wavetable_window);
+    wheel(PbWindow, -1); CHECK(state().wavetable_size == 1024 && state().wavetable_window == 10, "window size");
+    save_bmp(child, w, h, "playback_wavetable.bmp");
+    wheel(PbMode, -1); wheel(PbLength, 20); wheel(PbShape, -1); wheel(PbLoopType, -1); drag(PbWave, 0.3, 0.6);
+    CHECK(state().play_mode == 7 && state().grain_length == 924 && state().grain_shape == 2 && state().grain_type == 1 && std::abs(state().grain_position-39321) < 200, "grain %d %d %d %d", state().grain_length, state().grain_shape, state().grain_type, state().grain_position);
+    save_bmp(child, w, h, "playback_granular.bmp");
+
+    for (int size = 0; size < 3; ++size) for (int mode = 0; mode < 8; ++mode) {   // nothing overlaps or leaves the window
+        const int ww[] = {1920, 1180, 800}, hh[] = {1080, 640, 480};
+        w = ww[size]; h = hh[size]; view_size(v, w, h);
+        wheel(PbMode, 8); wheel(PbMode, -mode);
+        for (int page = 0; page < 2; ++page) {
+            if (page && !has(PbMore)) break;
+            if (page) click(PbMore);
+            int bad = 0;
+            for (int i = 0; i < ti->tool_count; ++i) {
+                const int *a = ti->tool_rect[i];
+                if (a[0] < 0 || a[1] < 0 || a[2] > w || a[3] > h) ++bad;
+                for (int j = 0; j < i; ++j) { const int *b = ti->tool_rect[j]; if (a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]) ++bad; }
+            }
+            CHECK(!bad && ti->tool_count > 5, "playback mode %d at %d: %d fields, %d misplaced", mode, w, ti->tool_count, bad);
+        }
+        if (has(PbMore)) click(PbMore);
+        if (size == 2 && (mode == 1 || mode == 4)) save_bmp(child, w, h, mode == 1 ? "playback_800.bmp" : "playback_slices_800.bmp");
+    }
+    f4(); save_bmp(child, w, h, "sample_editor_800.bmp");
+    wheel(SeEffect, 20); wheel(SeEffect, -8); click(SeSelect); save_bmp(child, w, h, "sample_params_800.bmp");
+    SendMessageW(child, WM_KEYDOWN, VK_DOWN, 0);
+    SendMessageW(child, WM_KEYDOWN, VK_F4, 0); SendMessageW(child, WM_KEYDOWN, VK_F1, 0); paint();
+    CHECK(ti->screen == 0, "back to the pattern");
+    v->lpVtbl->removed(v); v->lpVtbl->release(v); DestroyWindow(parent);
+    stop_inst(in); close_inst(in);
+}
+
+static void grp_asio()
+{
+    // every sample format there and back
+    const float x[] = {0, 0.5f, -0.5f, 0.999f, -1, 0.25f};
+    for (int type = 0; type < 28; ++type) {
+        if (!asio_sample_bytes(type)) continue;
+        uint8_t raw[64]; float y[6];
+        asio_write_samples(type, raw, x, 1, 6);
+        asio_read_samples(type, raw, y, 1, 6);
+        double worst = 0;
+        for (int i = 0; i < 6; ++i) worst = std::max(worst, (double)std::fabs(x[i]-y[i]));
+        CHECK(worst < 1e-4, "format %d: error %g", type, worst);
+    }
+    iasio_vtbl vt = fake_asio_vtbl();
+    auto prepare = [](double rate, void *) { g_asio_rate = rate; };
+    auto render = [](const float *in, int nin, float *out, int n, void *) {
+        g_asio_in = in && nin == 2 ? in[1] : 0;
+        for (int i = 0; i < n; ++i) { out[2*i] = 0.5f; out[2*i+1] = -0.25f; }
+    };
+    auto notify = [](int what) { g_asio_notified = what; };
+    FakeAsio d; d.face.v = &vt;
+    asio_info info;
+    CHECK(asio_host_open(&d.face, nullptr, 128, 0, prepare, render, nullptr, notify, &info) == 1, "open: %s", info.err);
+    CHECK(info.bufsize == 128 && d.frames == 128 && g_asio_rate == 96000 && d.started == 1, "size %d rate %.0f", info.bufsize, g_asio_rate);
+    const float input = 0.75f;
+    if (d.mem.size() == 8) {
+        asio_write_samples(d.type, d.mem[7].data(), &input, 1, 1);
+        d.cb->bufferSwitch(1, 1);
+        CHECK(((int32_t *)d.mem[1].data())[127] == 1073741824 && ((int32_t *)d.mem[3].data())[0] == -536870912, "output samples");
+        CHECK(((int32_t *)d.mem[0].data())[0] == 0, "wrong half written");
+        CHECK(std::fabs(g_asio_in-0.75f) < 1e-6, "input %.4f", g_asio_in);
+    } else CHECK(false, "%zu buffers", d.mem.size());
+    d.cb->asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+    CHECK(g_asio_notified == 1, "reset request lost");
+    asio_host_close();
+    CHECK(d.stopped == 1 && d.disposed == 1 && d.refs == 0 && !asio_host_running(), "close: %d %d %d", d.stopped, d.disposed, d.refs);
+    FakeAsio bad; bad.face.v = &vt; bad.init_ok = false;
+    CHECK(!asio_host_open(&bad.face, nullptr, 1, 0, prepare, render, nullptr, notify, &info) && bad.refs == 0 &&
+          strstr(info.err, "unplugged"), "failed init: '%s' refs %d", info.err, bad.refs);
+}
+
+static void grp_lifetime()
+{
+    // a view keeps the plugin alive after the host released the component
+    Inst in = open_inst();
+    Steinberg_IPlugView *v = in.ctrl->lpVtbl->createView(in.ctrl, "editor");
+    close_inst(in);
+    CHECK(g_info()->plugins_alive == 1, "plugin died under its view: %d", g_info()->plugins_alive);
+    v->lpVtbl->release(v);
+    CHECK(g_info()->plugins_alive == 0, "plugins alive %d", g_info()->plugins_alive);
+    // many instances
+    Inst many[8];
+    for (Inst &m : many) m = open_inst();
+    CHECK(g_info()->plugins_alive == 8, "8 instances: %d", g_info()->plugins_alive);
+    for (Inst &m : many) close_inst(m);
+    CHECK(g_info()->plugins_alive == 0 && g_info()->views_alive == 0, "leak: plugins %d views %d", g_info()->plugins_alive, g_info()->views_alive);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 3) {
+        printf("usage: host_test <PTVST.vst3 binary> <out folder> [groups]\n");
+        return 2;
+    }
+    g_out = argv[2];
+    std::string only = argc > 3 ? std::string(",") + argv[3] + "," : "";
+    g_lib = LoadLibraryA(argv[1]);
+    if (!g_lib) {
+        printf("cannot load %s (error %lu)\n", argv[1], GetLastError());
+        return 1;
+    }
+    auto init = (bool (*)())(void *)GetProcAddress(g_lib, "InitDll");
+    auto exitdll = (bool (*)())(void *)GetProcAddress(g_lib, "ExitDll");
+    auto gpf = (void *(*)())(void *)GetProcAddress(g_lib, "GetPluginFactory");
+    g_info = (PtvstTestInfo * (*)())(void *) GetProcAddress(g_lib, "ptvst_test_info");
+    if (!init || !exitdll || !gpf || !g_info) {
+        printf("exports missing\n");
+        return 1;
+    }
+    CHECK(init(), "InitDll");
+    g_info()->no_dialogs = 1;   // never a dialog or Explorer window: a test would wait for it forever
+    g_fac = (Steinberg_IPluginFactory *)gpf();
+    if (!g_fac) {
+        printf("no factory\n");
+        return 1;
+    }
+    Steinberg_PClassInfo ci{};
+    g_fac->lpVtbl->getClassInfo(g_fac, 0, &ci);
+    memcpy(g_cid, ci.cid, 16);
+
+    struct { const char *name; void (*fn)(); } groups[] = {
+        {"factory", grp_factory}, {"process", grp_process}, {"audio", grp_audio}, {"state", grp_state}, {"editor", grp_editor},
+        {"files", grp_files}, {"project", grp_project}, {"menu", grp_menu}, {"tools", grp_tools}, {"engine", grp_engine}, {"sample", grp_sample}, {"asio", grp_asio}, {"screens", grp_screens}, {"link", grp_link}, {"hardware", grp_hardware},
+        {"lifetime", grp_lifetime}};
+    for (auto &g : groups) {
+        if (!only.empty() && only.find(std::string(",") + g.name + ",") == std::string::npos) continue;
+        int before = g_checks;
+        g_group_fail = 0;
+        g.fn();
+        printf("%-10s %3d checks, %s\n", g.name, g_checks - before, g_group_fail ? "FAILED" : "ok");
+    }
+    CHECK(g_info()->plugins_alive == 0, "plugins alive at the end: %d", g_info()->plugins_alive);
+    CHECK(exitdll(), "ExitDll");
+    FreeLibrary(g_lib);
+    if (g_fail) printf("%d checks, %d FAILED\n", g_checks, g_fail);
+    else printf("%d checks, all ok\n", g_checks);
+    return g_fail ? 1 : 0;
+}

@@ -1,0 +1,67 @@
+# PTVST Roadmap
+
+Plan aus `C:\PTVST\PTVST.txt`, Abschnitt 5.
+
+## Erledigt
+- **Schritt 1 (2026-12-18):** Entscheidungen des Nutzers: Format VST3 (CLAP vielleicht später),
+  kostenlos (CE-Lizenz erlaubt das, MIT-Hinweis liegt bei), Klang-Weg A/B/C erst bei Schritt 5.
+- **Schritt 2 (2026-12-18), Version 0.1.0:** leeres Plugin.
+  - VST3 mit der C-Schnittstelle aus dem SDK 3.8 (MIT), eine Komponente mit eingebautem Controller.
+  - Busse: Stereo-Ausgang (still), MIDI rein, MIDI raus. Kategorie „Instrument|Sampler“.
+  - Transport: Tempo, Start/Stopp und Position vom Host, Step = floor(Viertel × 4) mod Pattern-Länge.
+  - Fenster: alle 16 Spuren nebeneinander (Note, Instrument, FX1, FX2), Farben der CE, Größe frei,
+    Schrift passt sich an (11–15 px), dann seitlich blättern. Cursor mit Tasten, Maus, Rad.
+  - Zustand im DAW-Projekt (Pattern, Fenstergröße, Zoom).
+  - Log `ptvst.log` mit `.old`, Testhost mit 5 Gruppen.
+
+- **Nachtrag 2026-12-18 (Wunsch des Nutzers):** Esc = REC-Modus (roter Rahmen um Spurköpfe und Raster,
+  „REC“ in der Titelzeile, nicht gespeichert). Pfeiltasten ohne Klick: Fokus aus dem leeren Rahmenfenster
+  des Hosts (`take_focus_from_frame`), Tasten auch über `IPlugView::onKeyDown`.
+
+- **Schritt 3 (2026-12-18), Version 0.2.0:** Tracker-Projekt lesen und anzeigen (nur lesen).
+  - Ordner mit „Open“/Strg+O wählen; `project.mt` (Tempo, Song, Spurnamen, Spurzahl, Raster-Teiler),
+    `instruments/*.mti|*.pti` (Name, Wiedergabe-Art), `patterns/pattern_NN.mtp` (alle Versionen 1–6, 8/12/16 Spuren).
+  - Umrechnungen wie die CE: v5→v6, Volume-FX (1117→1118, 1300→1302), Beat-Slice-Noten (v≤2),
+    MIDI-Spuren leeren (v≤4), Spurzahl; Projekt-Versionen 1–18 (alte Werte zurückgesetzt wie in der CE).
+  - Anzeige wie der Pattern-Editor der CE: FX-Buchstabe + Wert-Text (`makeFxValLabelWithAlgin`), erste
+    FX-Spalte zeigt `fx[1]`, Instrument 01–48 / M01–M16 / S1–S3, OFF/CUT/FAD.
+  - Pattern-Wechsel mit „<“ „>“ und Strg+Bild; Zustand `PTVS` Version 2 speichert das ganze Projekt.
+  - Tests: Gruppen `files` (Formate, alle 21 Beispielprojekte, v4-Dateien Byte für Byte) und `project`.
+
+- **Schritt 4 (2026-12-18), Version 0.3.0:** Hardware. Wunsch des Nutzers: eigener „VST-Mode“ statt
+  Emulator-Panel, Tracker nur als MIDI-Controller (kein Audio), Laufwerk per Knopf auf/zu ohne Explorer,
+  VST-Mode vom Plugin aus an/aus. Entscheidungen: eigene Firmware (nicht in die _EP-CE), Laufwerk durch
+  Neu-Anmelden.
+  - Firmware `sources\firmware\tracker-ce` (Kopie der CE 1.2.0b aus dem PT-Emulator, ohne Panel-Modus und
+    Emulator-Befehle), Bau `build_firmware.ps1` → `Firmware\PolyendTracker_VST_1.2.0b.ptf`.
+    USB 1209:0008 „Tracker VST“, Protokoll in `core/interface/core/interfaceVst.cpp`.
+  - Plugin `src/tracker_link.*`: winmm, AutoPlay-Sperre (IQueryCancelAutoPlay im ROT), Laufwerk vor
+    dem Zurückgeben sperren und abmelden, Wiederverbinden nach jedem Neu-Anmelden.
+  - Tests: `tests\firmware_test.ps1` (Emulator, 4 Fälle), Gruppen `link` (simulierter Tracker), `hardware`.
+
+- **Nachtrag 2026-12-18, Version 0.3.1 (Wunsch des Nutzers):** Menü wie in BlissDaw mit FILE, EDIT,
+  PREFERENCES, selbst gezeichnet (Großbuchstaben-Titel, Klappmenü mit Schatten, gelbe Haken, Tasten rechts).
+  Globale Einstellungen `settings.ini` (`src/settings.*`). Testgruppe `menu`.
+
+- **Nachtrag 2026-12-18, Version 0.4.0 (Wunsch des Nutzers: „die anderen Fenster“):** Entscheidung: Fenster
+  **nachbauen** (nicht den Emulator einbetten), Klang-Frage bleibt bei Schritt 5. Zuerst Instrument Parameters
+  (Seite 1 + 2) und Sample Loader, nur anzeigen. `src/screens.*`, `src/editor_ui.h`, `src/ce_tables.h`;
+  Instrument-Dateien ganz gelesen (Offsets mit arm-none-eabi-g++ ermittelt), Testgruppe `screens`
+  (Werte von Instrument 5 aus „Isobutane - Fifuci“ mit dem Emulator verglichen).
+- **Offen bei den Fenstern:** Sample Editor (Wellenform, Marker), Envelopes/Automation-Seite der Instrumente,
+  Song, Mixer, Performance, Config; Werte ändern (Schritt 6), Vorhören/Import (Schritt 5/6).
+
+## Offen
+- **Schritt 4, Rest:** am echten Tracker prüfen (Nutzer spielt die Firmware auf). Tasten-Belegung mit
+  dem Nutzer abstimmen; Pads/Encoder für REC-Eingabe kommen mit Schritt 6.
+- **Schritt 5:** Abspielen synchron zur DAW. Vorher Klang-Weg A/B/C mit dem Nutzer entscheiden.
+  Multi-Out je Spur, MIDI-Spuren als MIDI an die DAW.
+- **Schritt 6:** Bearbeiten, als Tracker-Projekt speichern, über den USB-Storage-Modus aufs Gerät.
+
+## Ideen (nicht zugesagt)
+- Song-Ansicht (Reihenfolge der Patterns) und Abspielen im Song-Modus.
+- Mikro-Move/Volume-Ansicht wie an der CE („m…“, „V…“).
+- Eigene Größe per Ziehen im Fenster für Hosts ohne Größenänderung.
+- REC-Modus: Noten mit PC-Tastatur und Pads eingeben (kommt mit Schritt 4/6).
+- Getrennte Klassen für Prozessor und Controller, falls eine DAW Einzelkomponenten nicht mag.
+- CLAP.

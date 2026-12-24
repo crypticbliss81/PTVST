@@ -1,0 +1,246 @@
+# PTVST Roadmap
+
+## Stand 0.5.0
+
+- Maussteuerung für Instrumente, Loader und Songliste, größere Schrift in Zusatzfenstern.
+- Sample Editor mit Wellenform und vier Markern. WAV/PTI per Drag and Drop.
+- Songliste bearbeiten, Projekt speichern und exportieren, Samples als WAV exportieren.
+- Aufnahme über den Stereo-Eingang der DAW. Hardwaregeräte werden in der DAW geroutet.
+- Einfacher Offline-Export der Sample-Spuren. Tracker-FX, Hüllkurven und Schleifen fehlen noch.
+- Lokale Dateipakete mit `patcher.ps1`. Export auf echter Karte und Audio-Routing in DAWs sind offen.
+
+Plan aus `C:\PTVST\PTVST.txt`, Abschnitt 5.
+
+## Erledigt
+- **Schritt 1 (2026-12-18):** Entscheidungen des Nutzers: Format VST3 (CLAP vielleicht später),
+  kostenlos (CE-Lizenz erlaubt das, MIT-Hinweis liegt bei), Klang-Weg A/B/C erst bei Schritt 5.
+- **Schritt 2 (2026-12-18), Version 0.1.0:** leeres Plugin.
+  - VST3 mit der C-Schnittstelle aus dem SDK 3.8 (MIT), eine Komponente mit eingebautem Controller.
+  - Busse: Stereo-Ausgang (still), MIDI rein, MIDI raus. Kategorie „Instrument|Sampler“.
+  - Transport: Tempo, Start/Stopp und Position vom Host, Step = floor(Viertel × 4) mod Pattern-Länge.
+  - Fenster: alle 16 Spuren nebeneinander (Note, Instrument, FX1, FX2), Farben der CE, Größe frei,
+    Schrift passt sich an (11–15 px), dann seitlich blättern. Cursor mit Tasten, Maus, Rad.
+  - Zustand im DAW-Projekt (Pattern, Fenstergröße, Zoom).
+  - Log `ptvst.log` mit `.old`, Testhost mit 5 Gruppen.
+
+- **Nachtrag 2026-12-18 (Wunsch des Nutzers):** Esc = REC-Modus (roter Rahmen um Spurköpfe und Raster,
+  „REC“ in der Titelzeile, nicht gespeichert). Pfeiltasten ohne Klick: Fokus aus dem leeren Rahmenfenster
+  des Hosts (`take_focus_from_frame`), Tasten auch über `IPlugView::onKeyDown`.
+
+- **Schritt 3 (2026-12-18), Version 0.2.0:** Tracker-Projekt lesen und anzeigen (nur lesen).
+  - Ordner mit „Open“/Strg+O wählen; `project.mt` (Tempo, Song, Spurnamen, Spurzahl, Raster-Teiler),
+    `instruments/*.mti|*.pti` (Name, Wiedergabe-Art), `patterns/pattern_NN.mtp` (alle Versionen 1–6, 8/12/16 Spuren).
+  - Umrechnungen wie die CE: v5→v6, Volume-FX (1117→1118, 1300→1302), Beat-Slice-Noten (v≤2),
+    MIDI-Spuren leeren (v≤4), Spurzahl; Projekt-Versionen 1–18 (alte Werte zurückgesetzt wie in der CE).
+  - Anzeige wie der Pattern-Editor der CE: FX-Buchstabe + Wert-Text (`makeFxValLabelWithAlgin`), erste
+    FX-Spalte zeigt `fx[1]`, Instrument 01–48 / M01–M16 / S1–S3, OFF/CUT/FAD.
+  - Pattern-Wechsel mit „<“ „>“ und Strg+Bild; Zustand `PTVS` Version 2 speichert das ganze Projekt.
+  - Tests: Gruppen `files` (Formate, alle 21 Beispielprojekte, v4-Dateien Byte für Byte) und `project`.
+
+- **Schritt 4 (2026-12-18), Version 0.3.0:** Hardware. Wunsch des Nutzers: eigener „VST-Mode“ statt
+  Emulator-Panel, Tracker nur als MIDI-Controller (kein Audio), Laufwerk per Knopf auf/zu ohne Explorer,
+  VST-Mode vom Plugin aus an/aus. Entscheidungen: eigene Firmware (nicht in die _EP-CE), Laufwerk durch
+  Neu-Anmelden.
+  - Firmware `sources\firmware\tracker-ce` (Kopie der CE 1.2.0b aus dem PT-Emulator, ohne Panel-Modus und
+    Emulator-Befehle), Bau `build_firmware.ps1` → `Firmware\PolyendTracker_VST_1.2.0b.ptf`.
+    USB 1209:0008 „Tracker VST“, Protokoll in `core/interface/core/interfaceVst.cpp`.
+  - Plugin `src/tracker_link.*`: winmm, AutoPlay-Sperre (IQueryCancelAutoPlay im ROT), Laufwerk vor
+    dem Zurückgeben sperren und abmelden, Wiederverbinden nach jedem Neu-Anmelden.
+  - Tests: `tests\firmware_test.ps1` (Emulator, 4 Fälle), Gruppen `link` (simulierter Tracker), `hardware`.
+
+- **Nachtrag 2026-12-18, Version 0.3.1 (Wunsch des Nutzers):** Menü wie in BlissDaw mit FILE, EDIT,
+  PREFERENCES, selbst gezeichnet (Großbuchstaben-Titel, Klappmenü mit Schatten, gelbe Haken, Tasten rechts).
+  Globale Einstellungen `settings.ini` (`src/settings.*`). Testgruppe `menu`.
+
+- **Nachtrag 2026-12-18, Version 0.4.0 (Wunsch des Nutzers: „die anderen Fenster“):** Entscheidung: Fenster
+  **nachbauen** (nicht den Emulator einbetten), Klang-Frage bleibt bei Schritt 5. Zuerst Instrument Parameters
+  (Seite 1 + 2) und Sample Loader, nur anzeigen. `src/screens.*`, `src/editor_ui.h`, `src/ce_tables.h`;
+  Instrument-Dateien ganz gelesen (Offsets mit arm-none-eabi-g++ ermittelt), Testgruppe `screens`
+  (Werte von Instrument 5 aus „Isobutane - Fifuci“ mit dem Emulator verglichen).
+- **Offen bei den Fenstern:** Sample Editor (Wellenform, Marker), Envelopes/Automation-Seite der Instrumente,
+  Song, Mixer, Performance, Config; Werte ändern (Schritt 6), Vorhören/Import (Schritt 5/6).
+
+## Offen
+- **Schritt 4, Rest:** am echten Tracker prüfen (Nutzer spielt die Firmware auf). Tasten-Belegung mit
+  dem Nutzer abstimmen; Pads/Encoder für REC-Eingabe kommen mit Schritt 6.
+- **Schritt 5:** Abspielen synchron zur DAW. Vorher Klang-Weg A/B/C mit dem Nutzer entscheiden.
+  Multi-Out je Spur, MIDI-Spuren als MIDI an die DAW.
+- **Schritt 6:** Bearbeiten, als Tracker-Projekt speichern, über den USB-Storage-Modus aufs Gerät.
+
+## Ideen (nicht zugesagt)
+- Song-Ansicht (Reihenfolge der Patterns) und Abspielen im Song-Modus.
+- Mikro-Move/Volume-Ansicht wie an der CE („m…“, „V…“).
+- Eigene Größe per Ziehen im Fenster für Hosts ohne Größenänderung.
+- REC-Modus: Noten mit PC-Tastatur und Pads eingeben (kommt mit Schritt 4/6).
+- Getrennte Klassen für Prozessor und Controller, falls eine DAW Einzelkomponenten nicht mag.
+- CLAP.
+# Stand 0.6.0
+
+- Erste portable Sample-Engine für den Stereo-Ausgang. Die DAW steuert Tempo und Position.
+- Pattern- und Song-Wiedergabe, Live-Vorschau, Tuning, Sample-Grenzen, Schleifen,
+  Lautstärke, Panorama, einfache Filter, Bit-Tiefe, Overdrive und Volume/Pan-FX.
+- Offen bleiben vollständige CE-Hüllkurven, LFOs, Delay/Reverb, weitere FX und
+  Slice-, Granular-, Wavetable- und Synth-Wiedergabe. Klangvergleich mit der CE steht aus.
+
+# Stand 0.7.0
+
+- 18 px Standardschrift und Zentrierung per Doppelklick.
+- Audio: vereinfachte CE-Hüllkurven und LFOs, resonante Filter, Delay/Reverb und
+  zusätzliche Step-FX.
+- Offen bleiben vollständiger CE-Klangvergleich, Granular/Wavetable, Synths und
+  komplexe Sequencer-FX.
+
+
+# Stand 0.8.0
+
+- Stoppen per Host oder PTVST hält die letzte Position. Lokale Wiedergabe startet
+  wieder am Cursor. Beim erneuten Start des Hosts gilt dessen Zeitposition.
+- Sample-Slices verwenden gespeicherte Marker. Wavetable und Granular laufen
+  in einer portablen, vereinfachten Umsetzung.
+- Weitere Step-FX für Gate, Roll, Glide, Slides, Zufallswerte und Akkord-Arpeggios.
+- Acht Stereo-Ausgänge, davon sieben optional. MIDI-Spuren senden Noten und Akkorde
+  an den Host. Nicht aktivierte Audio-Ausgänge bleiben auf Main.
+- Offen bleiben CE-Synths, vollständige Effekt- und Modulationsgleichheit sowie
+  Klangvergleich und Routing in einer echten DAW.
+- Testhost mit 494 erfolgreichen Prüfungen, darunter Stoppposition, Audio und MIDI.
+# Stand 0.9.0
+
+- VST fordert Tempo, musikalische Position und Transportstatus über
+  IProcessContextRequirements an. Gültiges Host-Tempo gilt auch im Stoppzustand.
+- PTVST.exe nutzt Editor, Transport und Audio-Engine gemeinsam mit dem VST.
+  Windows WaveOut bietet Audio-Auswahl, der MIDI-Ausgang ist optional.
+  Sample-Aufnahme nutzt den Windows-Standardeingang.
+- Verdeckter Starttest mit --smoke-test prüft Fenster, Audio, 120 BPM und Stop.
+## Stand 0.10.0
+
+- Stop hält die Position. Erneuter Start beginnt bei Step 1. Die DAW-Zeit
+  wird während der Wiedergabe relativ zum Neustart ausgewertet.
+- F5–F8 öffnen Hüllkurven/LFO, Mixer, Performance und Projektkonfiguration.
+  Mixer und Transposition wirken auf die Wiedergabe und werden im State gespeichert.
+- Pattern-Auswahl, Kopieren, Schneiden, Einfügen und Undo/Redo sind verfügbar.
+- Offen bleiben vollständige CE-Editor- und Klanggleichheit, weitere Step-Felder
+  sowie der Test in einer echten DAW. Mixer-/Performance-Werte liegen im
+  PTVST-State; ihr Export ins Tracker-Projektformat ist noch offen.
+
+## Stand 0.10.1
+
+- Hüllkurven/LFO: alle vier Loop-Arten, Grain- und Fine-tune-Ziele, Speichern in Instrument-Dateien.
+- Stem-Pegel wie bei der Wiedergabe.
+
+## Stand 0.10.2 · Wer startet
+
+- Entscheidung des Nutzers (2026-12-22): PTVST unterscheidet, wer startet. DAW-Start = DAW-Position,
+  auch nach Stop. Start im PTVST-Fenster (Leertaste) = eigener Lauf ab Step 1. Ersetzt das Verhalten aus
+  0.10.0 (`host_restart`/`host_origin_ppq` sind entfernt). Logik in `transport.h`, Tests in `process` und `audio`.
+- Sicherung: `sources/backup/2026-12-22_transport`.
+
+## Stand 0.11.0
+
+- EXE: WASAPI (geteilt und exklusiv), ASIO und WaveOut.
+
+## Stand 0.12.0
+
+- F5 bis F8 im Aufbau der CE, Performance-Effekte in der Engine, Pegelanzeigen im Mixer, Icon für die EXE.
+- Offen: Sample-Position, Step Repeater und Pattern-Effekte der Performance-Seite. (Erledigt in 0.13.0.)
+
+## Stand 0.13.0
+
+- Sample Editor mit 17 Effekten und Sample Playback nach der CE, die sechs fehlenden Performance-Effekte.
+- Slice Auto seit 0.14.0.
+- Offen: CC-Zeile und Modular-Effekte; Test in einer echten DAW, Klangvergleich mit einem echten Tracker.
+
+## Stand 0.15.0
+
+- EXE: Audio-Auswahl als Menü AUDIO mit Untermenüs, Tempo und Play in der Titelzeile.
+
+## Stand 0.17.0
+
+- Song-Fenster nach der CE (Raster, Liste, Tempo, Loop/Continue, Preview Track). REC schreibt MIDI-Noten der DAW.
+- Offen: Pattern-Namen (`patternsMetadata` der CE) lesen, zeigen und speichern.
+
+## Stand 0.18.0
+
+- Pattern-Namen lesen, zeigen, ändern und speichern. Damit ist der offene Punkt aus 0.17.0 erledigt.
+
+## Stand 0.19.0
+
+- Song: Spuren je Eintrag an/aus per Klick, Bearbeiten ohne REC, F9, Umbenennen per Doppelklick.
+- Offen: ausgeschaltete Spuren beim Speichern für den Tracker als eigene Patterns ausschreiben.
+
+## Stand 0.20.0
+
+- Song: Blöcke ohne Noten schaltbar, freie Zeile zum Anhängen, Patternwahl auch auf leere Patterns.
+
+## Stand 0.20.1
+
+- Offen: Warnung vor dem Schließen und bei „Open“ mit ungespeicherten Änderungen (EXE); Undo für die Song-Liste und die an/aus-Blöcke;
+  ausgeschaltete Spuren für den Tracker als eigene Patterns ausschreiben; Test in einer echten DAW.
+
+## Stand 0.21.0
+
+- Erledigt aus 0.20.1: Frage bei ungespeicherten Änderungen, Undo/Redo für Song-Liste und Blöcke.
+- Offen: ausgeschaltete Spuren für den Tracker als eigene Patterns ausschreiben; Test in einer echten DAW.
+
+## Stand 0.22.0 (22.12.2026)
+
+- VIEW: "Song mode" (F9) steht direkt unter "Project Config" (F8).
+- **Öffnen** zeigt jetzt Dateien: `project.mt` eines Tracker-Projekts, `.mod` oder `.it`. Vorher war es eine reine Ordnerauswahl ohne sichtbare Dateien.
+- **Speichern und Export** melden Erfolg und Fehler (Statuszeile, Fenster, Log). Namen werden passend gemacht (höchstens 32 Zeichen, ä wird ae). Ein leerer Ordner als Ziel ist erlaubt. Nach einem Fehler fragt der Dialog erneut.
+- Samples und Stems kommen immer in einen eigenen neuen Ordner ("<Projekt> samples", "<Projekt> stems", danach " 2" und so weiter). Noten ohne Sample bleiben im Stem still.
+- **FILE > Import file...** und Ziehen auf das Fenster: MOD und IT werden ein neues Projekt, MTP kommt in das erste leere Pattern, PTI, MTI und WAV in den nächsten freien Instrumentenplatz.
+- Grenzen beim Import: 8 Sample-Spuren; Arpeggio, Vibrato, Lautstärke-Slides und Sprünge fehlen; komprimierte IT-Samples fehlen; OctaMED (.med), XM und S3M werden nicht gelesen. Tempowechsel stehen als T-Effekt im Pattern, PTVST selbst spielt nur das Starttempo.
+- Samples aus Modulen liegen in `%LOCALAPPDATA%\PTVST\samples`, bis das Projekt gespeichert wird.
+
+## Stand 0.23.0 (22.12.2026)
+
+- **Tempowechsel:** Der Effekt T wirkt jetzt auch in PTVST, wie auf dem Tracker: ab seinem Step, bis die Wiedergabe endet. T mit STP hält nach dem Step an. Der nächste Start beginnt wieder mit dem Projekttempo.
+- Er gilt nur, wenn PTVST selbst den Takt vorgibt. In einer DAW oder mit MIDI-Clock bleibt deren Tempo maßgeblich.
+- Ein von Hand geändertes Tempo gilt sofort, bis zum nächsten T. Die Titelleiste der EXE zeigt beim Spielen das laufende Tempo.
+- Der Stem-Export rechnet die Tempowechsel mit.
+- Der MOD/IT-Import schreibt T an jede Stelle, an der das Modul das Tempo setzt (Schritte von 2 BPM). Früher importierte Module dafür neu importieren.
+- Ersetzt die Einschränkung "PTVST selbst spielt nur das Starttempo" aus 0.22.0.
+
+## Stand 0.24.0 (22.12.2026)
+
+- **Mixer:** Neue Projekte starten mit allen Spuren auf 80. Die Skala ist jetzt die des Trackers: 86 = 0 dB, 80 = -2,4 dB, 100 = +6 dB (vorher Prozent, 100 = 0 dB). Alte DAW-Stände und alte PTVST-Projekte werden umgerechnet und bleiben gleich laut.
+- Lautstärke und Mute der Spuren 1-8 werden aus `project.mt` gelesen und dort gespeichert. Panorama, Solo und Mute der MIDI-Spuren stehen in `.ptvst-project`. Stems enthalten Lautstärke und Panorama des Mixers.
+- **Master-Pegel** in der Titelzeile rechts neben Step: links oben, rechts unten, am Ende je ein Feld, das bei Übersteuerung zwei Sekunden rot bleibt.
+- **Save, Save as, Export > Tracker project** fragen nach einer `.mt`-Datei. Aus `Song.mt` wird der Ordner `Song` mit `project.mt`, Patterns, Instrumenten und Samples, weil der Tracker sie so braucht. Fremde Projekte werden nicht überschrieben.
+- **FILE > Import** ist ein Untermenü: Module, Pattern, Instrument, Sample, All files.
+
+## Stand 0.24.1 (22.12.2026)
+
+- **FILE:** Import steht jetzt unter dem Trennstrich, Export direkt darunter und ebenfalls als Untermenü: Project (MT), Samples (WAV), Stems (WAV).
+
+## Stand 0.25.0 (22.12.2026)
+
+- **Steps pro Pattern:** Das Feld "Length" in der Titelzeile ist einstellbar (EXE und VST): anklicken und tippen (1-128), mit gedrückter Maustaste hoch/runter ziehen (Umschalt = 8er-Schritte) oder Mausrad. Feste Werte unter TRACK > Steps per pattern. Gilt für alle 16 Spuren des Patterns. Beim Kürzen bleiben die Noten hinter dem Ende erhalten.
+- **Neues Menü TRACK** mit **Song mixdown** (WAV, 44,1 kHz, 16 Bit, stereo): der ganze Song, wie PTVST ihn spielt, mit Mixer, Mute/Solo, Effekten, Tempowechseln und Ausklang. Ohne Song das gezeigte Pattern. Nicht enthalten: Effekte der Performance-Seite und MIDI-Spuren. Übersteuert der Song, sagt PTVST um wie viel dB.
+- **FILE > Export > Instruments (PTI):** jedes Instrument als `.pti` in einem neuen Ordner "<Projekt> instruments".
+- **EDIT > Preferences** öffnet ein Fenster mit den Seiten Display (Display zoom, Font size), Audio (nur EXE, bisher Menü AUDIO) und General (Tracker-Schalter, Log-Datei). Die Menüs PREFERENCES und AUDIO gibt es nicht mehr.
+- **Display zoom** wie in BlissDaw: Automatic (Wert von Windows), 100, 125, 150, 175, 200 %. Er vergrößert alles, soweit die Titelzeile ins Fenster passt, und gilt für EXE und VST. PTVST.exe merkt sich jetzt auch die Schriftgröße.
+- PTVST.exe ist bei Windows-Skalierung über 100 % jetzt scharf, vorher zog Windows das Bild groß.
+- **Fehler behoben:** Stereo-Samples in `.pti` liegen beim Tracker als "erst alles links, dann alles rechts". PTVST las sie abwechselnd und spielte sie falsch.
+
+## Stand 0.25.1 (23.12.2026)
+
+- **MOD und IT leiser:** Samples aus Modulen kommen mit einem Drittel des Pegels herein. Die Mixer-Regler bleiben auf 80, die Pegelanzeige einer Spur geht damit bis höchstens 80 %, und vier Spuren zusammen übersteuern den Master nicht mehr. Schon gespeicherte Projekte ändern sich nicht; dafür das Modul neu importieren. XM liest PTVST weiterhin nicht.
+- **Neues Projekt stoppt die Wiedergabe**, ebenso das Öffnen eines anderen Projekts oder Moduls. Der Cursor steht danach auf Step 1. "Reload project" spielt weiter. Läuft die DAW, bestimmt sie wie bisher.
+
+## Stand 0.26.0 (23.12.2026)
+
+- **Karte ohne VST-Mode:** HARDWARE > "Card as drive" geht jetzt auch allein. "VST mode" und "Card as drive" sind unabhängig: Wer den VST-Mode abwählt, behält das Laufwerk, und umgekehrt. Erst wenn beide aus sind, ist der Tracker wieder normal. Ist nur die Karte an, bewirken Tasten, Pads und Drehknopf in PTVST nichts. Es ist keine neue Firmware nötig; der Tracker zeigt dabei weiter "VST mode" auf seinem Display, und Power beendet beides.
+- **Play am Tracker** startet und stoppt im VST-Mode die Wiedergabe, wie die Leertaste. Im Song-Fenster spielt Shift + Play nur das Pattern.
+- **Schrittweite nach einer Note:** TRACK > Steps after a note (0 bis 16), auch mit Umschalt + Plus/Minus. Gilt für PC-Tastatur und MIDI-Noten bei gestoppter Wiedergabe. Die Statuszeile zeigt sie als "Add". Bleibt gespeichert (für alle Projekte). Am Ende des Patterns bleibt der Cursor stehen.
+
+## Stand 0.26.1 (23.12.2026)
+
+- **Tote Verbindung zum Tracker:** PTVST fragt den Tracker jetzt jede Sekunde nach seinem Zustand. Kommt keine Antwort, öffnet es den MIDI-Port neu (nach etwa 3 Sekunden). Ein Klick auf "VST mode" oder "Card as drive" geht dabei nicht verloren.
+- **Power am Tracker bei offener Karte:** Aus dem VST-Mode heraus bleibt der Kartenmodus: Das Laufwerk verschwindet für einige Sekunden und kommt von selbst zurück. Noch einmal Power beendet auch die Karte. Nicht drücken, solange der PC auf die Karte schreibt.
+
+## Stand 0.27.0 (23.12.2026)
+
+- **Fenster mit den Tasten des Trackers umschalten (VST-Mode):** Song, Sample Playback, Sample Editor, Sample Recorder, Performance, Master (öffnet den Mixer) und Config. Params blättert durch Parameters, Effects und Envelopes. Die Taste File ist noch ohne Funktion.
+- **Die acht Tasten unter dem Display:** Mixer: Mute, mit Shift Solo, gehalten + Drehknopf = Lautstärke. Performance: Spur an/aus, mit Shift Mute; nochmal Performance = Spuren 9-16. Recorder: 1 = Aufnahme/Stopp, 2 = Speichern; auch Rec startet und stoppt. Envelopes und Config: wählt die Spalte.
+- **Pads in Performance:** wie am Tracker, Spalte = Effekt, Reihe = Wert (oberste Reihe = aus). Der Drehknopf ändert danach diesen Wert.
+- **Frage beim Beenden (PTVST.exe):** Ist der Tracker noch im VST- oder Kartenmodus, fragt PTVST, ob er zurück in den normalen Modus soll. Ja gibt auch die Karte sauber frei. Ist darauf noch etwas offen, bleibt PTVST offen und sagt es. In der DAW kommt keine Frage.

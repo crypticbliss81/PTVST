@@ -1,0 +1,40 @@
+// editor_tools.h - Instrument Envelopes, Mixer, Performance and Config, laid out like the Tracker CE:
+// lists and bars in eight columns, labels below (CE: gInstrEdit, gMasterParams, gPerformance, gConfigEdit).
+#pragma once
+#include "model.h"
+#include "screens.h"
+
+namespace ptv::tools {
+enum Screen { EnvelopeScreen, MixerScreen, PerformanceScreen, ConfigScreen };
+enum Kind {
+    EnvDest, EnvType, EnvAttack, EnvDecay, EnvSustain, EnvRelease, EnvAmount,
+    LfoShape, LfoSpeed, LfoAmount, WtWave, WtWarpX, WtWarpY, WtSustain,
+    Volume, Pan, Mute, Solo,
+    PerfRow, PerfFx, PerfTrack,
+    CfgGroup, CfgItem, TrackCount, GridDivision, Tempo, Transpose, PadFeedback, ArrowRepeat
+};
+enum Style { Button, List, BarV, BarH, Name };
+struct Field {
+    RECT rect{};
+    Kind kind = EnvDest;
+    Style style = Button;
+    int index = 0, value = 0, lo = 0, hi = 1;
+    RECT track{};              // the part of a bar or list that the mouse maps to values
+    int first = 0, row_h = 1;  // lists: first row shown
+};
+constexpr int kMaxFields = 80;
+struct Layout {
+    Field fields[kMaxFields]{};
+    int count = 0;
+};
+struct Selection { int dest = 0, group = 0, item = 0; };   // what the lists on the left show
+
+void draw(HDC dc, const screens::Metrics &m, RECT area, Screen screen, const Project &p,
+          int instrument, const Selection &sel, int focus, const float *levels, Layout &out);
+// The value under the mouse. False where a click changes nothing.
+bool value_at(const Field &f, int x, int y, int &value);
+// Both return true when the project changed.
+bool set(Project &p, int instrument, Selection &sel, const Field &f, int value);
+bool adjust(Project &p, int instrument, Selection &sel, const Field &f, int delta);   // wheel, Up/Down
+const char *hint(Screen s);
+}

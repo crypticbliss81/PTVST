@@ -1,0 +1,138 @@
+// model.h - project data, laid out like the Tracker CE pattern (mtSequencer.h strPattern)
+//
+// A project holds every pattern of a Tracker project folder plus the song order,
+// tempo and track names (read by project_io). The editor shows one pattern at a time.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace ptv {
+
+constexpr int kMaxTracks = 16;   // CE: kAllTracks
+constexpr int kMaxSteps = 128;   // CE: MAXSTEP + 1
+constexpr int kFxSlots = 2;      // CE: kStepFxSlots
+constexpr int kDefaultLength = 32;
+constexpr int kMaxPattern = 255; // CE: PATTERN_INDEX_MAX, patterns are numbered from 1
+constexpr int kInstruments = 48; // CE: kSampleInstrumentsCount
+
+enum : int8_t {                  // CE: STEP_NOTE_*
+    kNoteEmpty = -1,
+    kNoteOffFade = -2,
+    kNoteOffCut = -3,
+    kNoteOff = -4,
+};
+
+struct Fx {
+    uint8_t type = 0;            // CE: strFxConsts::enFxType, 0 = none
+    uint8_t value = 0;
+};
+
+struct Step {
+    int8_t note = kNoteEmpty;
+    uint8_t instrument = 0;
+    Fx fx[kFxSlots];
+    int8_t volume = -1;          // CE: STEP_VELO_DEFAULT
+    int8_t micromove = -1;
+
+    bool noteEmpty() const { return note == kNoteEmpty || note < kNoteOff; }
+    bool noteOff() const { return note == kNoteOffFade || note == kNoteOffCut || note == kNoteOff; }
+};
+
+struct Track {
+    uint8_t length = kDefaultLength - 1;   // counts from 0 like the CE
+    Step step[kMaxSteps];
+};
+
+struct Pattern {
+    Track track[kMaxTracks];
+    int length() const { return track[0].length + 1; }
+};
+
+// A sample instrument as the .pti / .mti file holds it (CE: strInstrument). An empty slot is
+// all zero, like the CE shows it (volume -inf dB, panning -50).
+struct Envelope {
+    float amount = 1;
+    uint16_t delay = 0, attack = 0, hold = 0, decay = 0;
+    float sustain = 1;
+    uint16_t release = 0;
+    uint8_t loop = 0, enable = 0;
+};
+struct Lfo {
+    uint8_t shape = 0, speed = 0, bend = 0, sustain = 0;
+    float amount = 1;
+};
+static_assert(sizeof(Envelope) == 20 && sizeof(Lfo) == 8);
+struct Instrument {
+    bool active = false;
+    uint8_t play_mode = 0;       // CE: playMode (0 single shot ... 7 granular)
+    std::string sample;          // sample file name
+    std::string source_path;     // original WAV or PTI path for files added in the editor
+    bool edited = false;
+    bool env_edited = false;     // envelopes or LFOs changed in PTVST
+    uint8_t volume = 0;          // 0-100 (CE: ampLogValues index)
+    int16_t panning = 0;         // 0-100, 50 = centre
+    int8_t tune = 0;             // -24..24 semitones
+    int8_t fine_tune = 0;        // -100..100
+    bool filter_enable = false;
+    uint8_t filter_type = 0;     // 0 low-pass, 1 high-pass, 2 band-pass
+    float cutoff = 0.0f;         // 0-1
+    float resonance = 0.0f;      // 0-4.3
+    uint8_t overdrive = 0;       // 0-100
+    uint8_t bit_depth = 0;       // 4-16
+    uint8_t reverb_send = 0;     // 0-100
+    uint8_t delay_send = 0;      // 0-100
+    uint16_t glide = 0;
+    uint16_t start = 0, loop1 = 0, loop2 = 0, end = 0;   // 0-65535 of the sample length
+    uint8_t slices = 0;
+    uint16_t slice_points[48]{};
+    uint8_t selected_slice = 0;
+    bool slice_play_through = false;
+    uint16_t wavetable_size = 2048;
+    uint32_t wavetable_window = 0;
+    uint16_t grain_length = 44, grain_position = 32768;
+    uint8_t grain_shape = 1, grain_type = 0;
+    Envelope envelope[6];       // CE: amp, pan, cutoff, wavetable/granular, granular position, fine tune
+    Lfo lfo[6];
+};
+
+struct TrackMix {
+    uint8_t volume = 100, pan = 50;
+    bool mute = false, solo = false;
+};
+
+struct Project {
+    std::string name = "New project";
+    std::string folder;          // folder it was read from (UTF-8), empty for a new project
+    int trackCount = 16;         // tracks shown: 4, 8, 12 or 16 (CE: maxTracksMode)
+    int pattern = 1;             // pattern shown, 1-255
+    Pattern pat;                 // the pattern shown (kept in step with patterns[pattern])
+    std::map<int, Pattern> patterns;   // all patterns of the project, by number
+    std::vector<uint8_t> song;   // song order: pattern numbers (CE: strSong.playlist)
+    float tempo = 130.0f;        // CE: globalTempo
+    int step_div = 4;            // a darker row every N steps (CE: patternDiv + 1)
+    std::string track_name[kMaxTracks];
+    Instrument instrument[kInstruments];
+    TrackMix mix[kMaxTracks];
+    int transpose = 0;           // performance transpose in semitones
+
+    Project();
+    void clear();
+    // Shows pattern n (1-255). A number with no pattern shows an empty one.
+    void select_pattern(int n);
+    // Next / previous pattern number that exists, or n itself.
+    int next_pattern(int n, int dir) const;
+};
+
+// Plugin state saved in the DAW project.
+struct EditorPrefs {
+    int width = 1520, height = 820;   // fits 16 tracks at 96 dpi
+    int zoom = 18;               // font height in pixels, 0 = automatic
+};
+std::vector<uint8_t> save_state(const Project &p, const EditorPrefs &e);
+bool load_state(Project &p, EditorPrefs &e, const uint8_t *d, size_t n);
+
+} // namespace ptv

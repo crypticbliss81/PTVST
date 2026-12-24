@@ -1,0 +1,29 @@
+# Claude bleibt lokal
+claude.exe
+.claude/
+CLAUDE.local.md
+
+# Toolchain und Build-Ausgaben
+/sources/build/
+/sources/toolchain/
+/sources/out/
+/sources/modules_out/
+*.exe
+*.o
+*.a
+*.axf
+*.vhd
+__pycache__/
+node_modules/
+
+# Lokale Einstellungen, Logs, Autosave
+/*.cfg
+*.log
+*.log.old
+/Autosave/
+
+# Secrets
+.env
+.env.*
+*.pem
+*.pfx

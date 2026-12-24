@@ -1,0 +1,26 @@
+// Icon and file details of PTVST.exe (Task Manager shows FileDescription).
+// PTVST_NUMBERS (0,12,0,0) comes from build_windows.ps1, taken from src/version.h.
+#include <windows.h>
+#include "../src/version.h"
+1 ICON "ptvst.ico"
+1 VERSIONINFO
+FILEVERSION PTVST_NUMBERS
+PRODUCTVERSION PTVST_NUMBERS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+{
+    BLOCK "StringFileInfo"
+    {
+        BLOCK "040904B0"
+        {
+            VALUE "CompanyName", PTVST_VENDOR
+            VALUE "FileDescription", PTVST_NAME
+            VALUE "FileVersion", PTVST_VERSION
+            VALUE "InternalName", PTVST_NAME
+            VALUE "OriginalFilename", "PTVST.exe"
+            VALUE "ProductName", PTVST_NAME
+            VALUE "ProductVersion", PTVST_VERSION
+        }
+    }
+    BLOCK "VarFileInfo" { VALUE "Translation", 0x409, 1200 }
+}

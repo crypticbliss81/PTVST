@@ -1,0 +1,129 @@
+# PTVST
+
+## Noteneingabe ab 0.5.1
+
+Esc aktiviert den roten REC-Rahmen. Im Pattern auf die Notenspalte gehen und die Klaviertasten drücken. Die Tastenpositionen entsprechen BlissDaw. `+` und `-` ändern die Oktave, Strg+Hoch/Runter wählt das Instrument. `1` oder `^` setzt Note Off. In der Instrumentspalte können zwei Ziffern eingegeben werden.
+
+Bei ausgeschaltetem REC werden Noten über den MIDI-Ausgang zum Host geschickt. Für hörbare Vorschau muss die DAW diesen Ausgang an ein Instrument routen. Die Standardanzeige „New project“ in der Titelzeile entfällt.
+
+## Stand 0.5.0
+
+- **FILE** enthält New, Open, Save, Save as und den Export von Tracker-Projekten, Samples und einfachen WAV-Spuren.
+- **VIEW** öffnet Song Mode, Sample Editor und Sample Recorder. F4 zeigt die Wellenform. Start, Loop 1, Loop 2 und End lassen sich auswählen und mit der Maus verschieben.
+- Instrument Parameters lassen sich mit Mausrad oder Ziehen ändern. Im Sample Loader öffnen Doppelklick und Enter Ordner oder importieren Dateien. WAV und PTI können auch auf das Plugin gezogen werden und belegen den nächsten freien Instrumentplatz.
+- **HARDWARE** enthält VST mode und Card as drive. Neue Projekte und importierte WAV-Instrumente erhalten Vorschlagsnamen.
+- Der Recorder nimmt bis zu 120 Sekunden Stereo auf. Die DAW routet ihre Audioquelle auf **Record input**. ASIO- und Wave-Geräte werden über die DAW ausgewählt. Save to slot schreibt eine WAV-Datei und importiert sie.
+- Der einfache Stem-Export berücksichtigt Noten, Tuning, Lautstärke und Panorama. Tracker-FX, Hüllkurven und Schleifen fehlen. MIDI-Spuren werden nicht als Audio gerendert.
+- Tracker-Export und Aufnahme wurden noch nicht in einer echten DAW oder auf einer Tracker-Karte geprüft. Export legt einen neuen Projektordner an. Vorhandene fremde Ordner werden nicht überschrieben.
+
+`sources\patcher.ps1` erstellt und installiert lokale Dateipakete ohne neue Patch-EXE. Vorhandene Dateien werden unter `sources\backup` gesichert. Änderungen am C++-Code benötigen weiterhin einen Build.
+
+```powershell
+.\sources\patcher.ps1 -Package C:\PTVST-patch -CreatePackage -Files 'sources/src/version.h'
+.\sources\patcher.ps1 -Package C:\PTVST-patch -WhatIf
+.\sources\patcher.ps1 -Package C:\PTVST-patch
+```
+
+Der Pattern-Editor des Trackers als VST3-Plugin für BlissDaw und andere DAWs, mit allen Spuren nebeneinander.
+Kostenlos. Nicht von Polyend.
+
+## Starten
+- Das Plugin ist der Ordner `C:\PTVST\PTVST.vst3`. Installiert ist eine Kopie in
+  `C:\Program Files\Common Files\VST3\PTVST.vst3`, dort findet BlissDaw es.
+- Nach einem neuen Build die Kopie erneuern (DAW vorher schließen, Windows fragt nach Adminrechten):
+  `powershell -ExecutionPolicy Bypass -File C:\PTVST\sources\install_windows.ps1`
+- Log: `%LOCALAPPDATA%\PTVST\ptvst.log` (vorheriger Lauf: `ptvst.log.old`). Lädt eine DAW das Plugin
+  direkt aus `C:\PTVST`, liegt das Log in `C:\PTVST`.
+
+## Tracker-Fenster (neu in 0.4.0)
+Wie am Tracker gibt es neben dem Pattern weitere Fenster (Menü **VIEW** oder Tasten):
+| Taste | Fenster | Tracker-Taste |
+|---|---|---|
+| F1 | Pattern | Pattern |
+| F2 | Instrument Parameters (Seite 1), nochmal F2 = Instrument Effects (Seite 2) | Params |
+| F3 | Sample Loader | Sample Load |
+
+- **Instrument Parameters**: Volume, Panning, Tune, Finetune, Filter, Cutoff, Resonance; Seite 2 Overdrive, Bit depth,
+  Reverb send, Delay send. Werte und Balken wie am Tracker, aus den Instrument-Dateien des Projekts.
+  Links/Rechts wählt den Wert, Enter (auf More/Back) wechselt die Seite, Strg + Hoch/Runter oder Bild hoch/runter wählt das Instrument.
+- **Sample Loader**: links die Ordner und Dateien (.wav, .pti) – Start ist die Karte des Trackers (wenn als Laufwerk offen)
+  oder die Karte/Kopie, auf der das Projekt liegt. In der Mitte die 48 Instrumente, rechts Angaben zur gewählten Datei.
+  Hoch/Runter wählt, Links/Rechts wechselt die Liste, Enter oder Doppelklick öffnet einen Ordner, Rücktaste geht hoch.
+- **Noch nicht**: Werte ändern, Vorhören, Importieren (kommt mit Klang und Bearbeiten). Sample Editor und die anderen Fenster folgen.
+
+## Menü (neu in 0.3.1)
+Oben links wie in BlissDaw: **FILE**, **EDIT**, **PREFERENCES**. Klick auf einen Titel öffnet das Menü,
+mit der Maus über die anderen Titel fahren wechselt, Klick daneben oder Esc schließt. Mit offenem Menü gehen
+auch die Pfeiltasten (hoch/runter = Eintrag, links/rechts = anderes Menü) und Enter.
+| Menü | Inhalt |
+|---|---|
+| FILE | Open project… (Strg + O), Reload project (Strg + R, liest den Ordner neu, bleibt beim Pattern), Show project folder (Explorer), Tracker: VST mode, Card as drive |
+| EDIT | Record mode (Esc), voriges/nächstes Pattern, erster/letzter Step. Undo, Cut, Copy, Paste, Delete sind schon da, aber grau: Bearbeiten kommt später |
+| VIEW | Pattern (F1), Instrument Parameters (F2), Instrument Effects, Sample Loader (F3), voriges/nächstes Instrument (seit 0.4.0) |
+| PREFERENCES | Schriftgröße (Automatisch, 10–24 px), Tracker: Pads leuchten beim Drücken, gehaltene Pfeiltasten wiederholen; Log-Datei öffnen |
+
+Die Tracker-Einstellungen gelten für alle Projekte und stehen in `%LOCALAPPDATA%\PTVST\settings.ini`;
+Schriftgröße und Fenstergröße gehören zum DAW-Projekt.
+
+## Tracker als Controller (VST-Mode, neu in 0.3.0)
+Dafür braucht der Tracker die eigene PTVST-Firmware: `C:\PTVST\Firmware\PolyendTracker_VST_1.2.0b.ptf`
+(Community Edition 1.2.0b mit VST-Mode; nur für den ursprünglichen Tracker, nicht Tracker+ oder Mini).
+
+**Aufspielen (macht nur der Nutzer, nur über das Update-Menü des Trackers):** die Datei auf die Karte
+des Trackers in den Ordner `Firmware` kopieren, dann am Tracker *Config > Firmware > Firmware update*.
+Zurück geht es genauso mit einer normalen Firmware. Vorher sichern, was auf der Karte wichtig ist.
+
+| Was | Wie |
+|---|---|
+| VST-Mode an | Knopf „VST mode“ oben im Plugin, oder am Tracker *Config > USB > VST mode*. Der Tracker meldet sich dann als „Tracker VST“ an (nur MIDI, kein Audio) und zeigt „VST mode“ |
+| VST-Mode aus | Knopf „VST mode“ noch einmal, oder Power am Tracker, oder Kabel ziehen |
+| Karte als Laufwerk | Knopf „Drive“ (nur im VST-Mode): die Karte erscheint als Laufwerk, ohne dass sich ein Explorer-Fenster öffnet; die Statuszeile zeigt den Buchstaben. „Open“ startet dann im Ordner `Projects` der Karte |
+| Laufwerk zu | Knopf „Drive“ noch einmal: Windows schreibt alles fertig und gibt das Laufwerk frei, erst dann bekommt der Tracker die Karte zurück. Ist noch etwas darauf offen, bleibt es offen und die Statuszeile sagt es |
+| Tasten am Tracker | Pfeile = Cursor (gehalten: wiederholt), Shift + Pfeil = 16 Steps bzw. nächste Spur, Rec = REC-Modus, Drehknopf = Steps (mit Shift 16), Pattern gedrückt + Drehknopf = Pattern wechseln |
+| Pads | leuchten beim Drücken auf (zeigt, dass sie ankommen) |
+| Statuszeile | „Tracker: not found / normal mode / VST mode“, dazu Laufwerk und Probleme |
+
+Gut zu wissen:
+- Jeder Wechsel (VST-Mode an/aus, Laufwerk auf/zu) meldet den Tracker neu an: MIDI ist dann etwa
+  2 Sekunden weg, PTVST verbindet sich von selbst wieder.
+- Ein MIDI-Anschluss kann unter Windows nur von einem Programm geöffnet sein. Hat die DAW den Anschluss
+  „Tracker VST“ (oder zum Einschalten „Tracker“) schon offen, sagt die Statuszeile „in use“: dann den
+  Anschluss in den MIDI-Einstellungen der DAW abwählen, oder den VST-Mode am Tracker im Menü einschalten.
+- Die Windows-Einstellungen für automatische Wiedergabe bleiben unverändert; PTVST hält sie nur für die
+  Karte des Trackers zurück, solange es läuft.
+
+## Was 0.2.0 kann
+| Was | Wie |
+|---|---|
+| Projekt öffnen | Knopf „Open“ oben oder Strg + O, dann den Projektordner wählen (der Ordner mit `project.mt`, z. B. `Projects\Mein Song`). PTVST liest nur, es ändert dort nichts |
+| Pattern | „<“ und „>“ oben oder Strg + Bild auf/ab: voriges/nächstes Pattern des Projekts |
+| Anzeige | Noten, Instrumente (01–48, M01–M16 für MIDI) und FX mit den Kürzeln wie am Tracker, Spurnamen aus dem Projekt; alte Dateien werden wie von der CE umgerechnet |
+| REC | Esc schaltet den Aufnahme-Modus ein und aus; an = roter Rahmen um das Trackerfeld und „REC“ oben |
+| Tasten | gehen ohne vorherigen Klick: PTVST holt sich den Fokus aus dem leeren Plugin-Fenster der DAW |
+| Spuren | so viele wie im Projekt eingestellt (4, 8, 12 oder 16) nebeneinander, Farben wie die CE |
+| Fenster | Größe frei; passt das Pattern ganz hinein, steht es oben, sonst scrollt es wie am Tracker |
+| Schrift | automatisch 10–15 px, so dass alle Spuren passen; Strg + Rad oder Strg +/− ändert, Strg + 0 = automatisch |
+| Cursor | Pfeile, Bild auf/ab (16 Steps), Pos1/Ende, Tab = nächste Spur, Mausklick, Mausrad |
+| Transport | Tempo, Start/Stopp und Position kommen von der DAW, der Playhead läuft mit (4 Steps je Viertel) |
+| Ton | Stereo-Ausgang, noch still; MIDI-Eingang und -Ausgang sind angemeldet |
+| Speichern | das ganze geöffnete Projekt (alle Patterns, Song-Reihenfolge, Spurnamen), Fenstergröße und Zoom stehen im DAW-Projekt |
+
+## Rechtliches
+- VST3-C-Schnittstelle: Steinberg, MIT (`PTVST.vst3\Contents\Resources\LICENSE-VST3.txt`).
+- Farben, Datenaufbau, Dateiformate und FX-Anzeige aus der Polyend Tracker Community Edition, MIT mit
+  Einschränkung (`LICENSE-TRACKER-CE.txt`). PTVST darf deshalb nicht verkauft werden.
+- Die Firmware ist eine geänderte Community Edition (Quellen und Lizenz in `sources\firmware\tracker-ce`).
+  „PolyendTrac…“ im Dateinamen verlangt der Bootloader des Trackers, sonst zeigt er die Datei nicht an.
+
+## English
+PTVST shows the Tracker pattern editor with all tracks side by side as a VST3 plugin.
+
+New in 0.4.0: Tracker screens rebuilt after the CE: Instrument Parameters (pages 1 and 2) and Sample Loader (file browser, instrument list, file facts), menu VIEW, keys F1/F2/F3 and the Tracker's Pattern/Params/Sample Load buttons. Instrument files are now read completely (all values, old versions translated like the CE). Values are shown only; changing them comes later.
+
+New in 0.3.1: a menu bar in the manner of BlissDaw: FILE (open, reload, show folder, VST mode, card as drive), EDIT (record mode, patterns, first/last step; editing entries greyed until editing exists), PREFERENCES (font size, Tracker pad lights and button repeat, open the log). Global preferences live in `%LOCALAPPDATA%\PTVST\settings.ini`.
+
+New in 0.3.0: VST mode. With its own firmware (`Firmware\PolyendTracker_VST_1.2.0b.ptf`, the Tracker CE with VST mode) the Tracker becomes a USB MIDI controller "Tracker VST" (no audio): its buttons, pads and encoder move the cursor, toggle record mode and switch patterns, and the plugin lights its pads. The "VST mode" button switches the mode on and off; the "Drive" button opens the Tracker's card as a drive without an Explorer window (AutoPlay is held back for it) and gives it back safely (flushed, locked and dismounted first).
+
+New in 0.2.0: opens a Tracker project folder (Open button or Ctrl+O) read-only: all patterns, song order, track names and instrument names, with the same old-version conversions as the Tracker CE. Steps show the Tracker's own FX labels and instrument numbers. Ctrl+PgUp/PgDn or the < > buttons switch patterns. The whole project is stored in the DAW project.
+
+0.1.0: first plugin: VST3 bundle, resizable editor with all 16 tracks, host transport with a moving playhead, silent stereo output, MIDI in/out buses, state saved in the DAW project. Esc toggles record mode (red frame), keys work without clicking into the window first.

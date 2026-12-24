@@ -1,0 +1,230 @@
+# Übergabe: PTVST 0.4.0
+
+Polyend Tracker als VST3-Plugin. Idee und Plan: `C:\PTVST\PTVST.txt`. Stand: 2026-12-18, Schritt 4 (Hardware,
+VST-Mode) gebaut und im Emulator/Testhost geprüft, am echten Tracker noch nicht.
+
+- Plugin: `C:\PTVST\PTVST.vst3` (Bundle, die DLL liegt in `Contents\x86_64-win\PTVST.vst3`).
+- Quellen und alles andere: `C:\PTVST\sources`. Plan und Erledigtes: `sources\ROADMAP.md`.
+- Tests: **478 Prüfungen in 11 Gruppen, alles ok**, dazu der Firmware-Test im Emulator (4 Fälle ok).
+  Build mit **0 Warnungen**.
+- Firmware für den Tracker: `C:\PTVST\Firmware\PolyendTracker_VST_1.2.0b.ptf` (spielt nur der Nutzer auf,
+  über das Update-Menü des Trackers).
+- Kein Git-Repository: vor größeren Änderungen selbst Kopien anlegen, in `sources\backup\<Datum>_<was>`
+  (letzte: `2026-12-18_schritt4_vor_plugin`, Stand 0.2.0 vor den Plugin-Änderungen für Schritt 4).
+
+## 1. Regeln des Nutzers
+- Antworten auf Deutsch, in einfachen Worten. Kommentare im Code, Oberfläche und Log englisch.
+- Aufbau wie BlissDaw und PT-Emulator: oben nur, was man zum Starten braucht, alles andere in `sources`.
+- Werkzeuge nur aus `sources\toolchain` (nichts installieren).
+- Echter Tracker: nie am Bootloader vorbei flashen, nichts auf seiner Karte löschen, erst im Emulator testen.
+- **Entscheidungen vom 2026-12-18:** nur VST3 (CLAP vielleicht später), **kostenlos**,
+  Klang-Weg (A Emulator, B eigene Engine, C Mischform) wird **erst bei Schritt 5** entschieden.
+- **Hardware (2026-12-18):** eigene Firmware nur mit „VST-Mode“ (heißt nicht „Panel“), Kopie der CE unter
+  `sources\firmware`, **nicht** in die _EP-CE des PT-Emulators einbauen. Tracker nur MIDI-Controller, kein Audio.
+  Laufwerk durch Neu-Anmelden des Trackers (MIDI kurz weg), ohne Explorer (AutoPlay-Sperre nur solange PTVST
+  läuft, Windows-Einstellungen bleiben). VST-Mode vom Plugin aus an/aus.
+- Rechtliches: CE-Lizenz verbietet ein bezahltes Plugin, das den Tracker als Ganzes nachbaut, und
+  „Polyend“ in einem kommerziellen Produkt. Werks-Synths (`.psyn`) nur nicht-kommerziell. Deshalb
+  heißt das Plugin nur „PTVST“, Hersteller „Cryptic Bliss“, kein Polyend-Logo.
+
+## 2. Bauen und testen
+- Bauen: `powershell -ExecutionPolicy Bypass -File C:\PTVST\sources\build_windows.ps1` (`-Tests` baut den
+  Testhost mit, `-DebugBuild` ohne Optimierung). Übersetzt alle `src\*.cpp` parallel, etwa 10 s.
+  Die DAW muss das Plugin dafür entladen haben.
+- Testen: `powershell -ExecutionPolicy Bypass -File C:\PTVST\sources\test_windows.ps1` (baut vorher;
+  `-Nur editor,state`, `-NoBuild`, `-Projekte <Ordner>`). Letzte Zeile muss „N checks, all ok“ sein. Ausgabe:
+  `sources\build\test\test.log`, Plugin-Log des Testlaufs `sources\build\test\ptvst.log`,
+  Bilder des Fensters `sources\build\test\out\*.png` (1920×1080, 1280×720, 800×480, Cursor, Klick, Playing,
+  `editor_project*.png` = echtes Projekt).
+- Echte Tracker-Projekte für die Tests: `C:\tracker backup\Projects` (21 Demo-Projekte, Sicherung des
+  Nutzers: **nur lesen, nie schreiben**). Fehlt der Ordner, überspringen `files`/`project` diesen Teil.
+- Compiler: llvm-mingw (clang 23), C++17, statisch gelinkt; das Plugin braucht nur Windows-DLLs
+  (UCRT, user32, gdi32, msimg32, ole32, shell32 für den Ordner-Dialog, winmm für MIDI zum Tracker).
+- Offsets der CE-Strukturen wurden mit dem ARM-gcc aus der Toolchain gemessen (kleine `offsetof`-Datei gegen die
+  CE-Header, `-I` wie im CE-Makefile, Ergebnis mit `objdump -s -j .rodata`). So bei Formatfragen wieder vorgehen.
+
+## 3. Aufbau
+- `src/plugin.cpp`: VST3-Teil. **Eine Komponente** (`Plugin`), die IComponent, IAudioProcessor und
+  IEditController zugleich ist (je eine `Face {vtbl, self}`). `getControllerClassId` sagt „keiner“.
+  Fabrik mit IPluginFactory2 (Unterkategorie `Instrument|Sampler`). Exporte: `GetPluginFactory`,
+  `InitDll`, `ExitDll`, `ptvst_test_info` (Zähler für die Tests, `testhook.h`).
+  Klassen-ID `19C837FA-5E3E4537-8B8817F2-E898FC0B` **nie ändern** (sonst finden DAW-Projekte das Plugin nicht).
+- `src/instance.h`: Zustand einer Instanz. `Transport` (Atomics, schreibt der Audio-Thread),
+  `Project` + `EditorPrefs` unter `lock`, `project_rev` (Editor zeichnet neu), `pattern_length` (Kopie für den Audio-Thread).
+- `src/model.h/.cpp`: Pattern wie `strPattern` der CE (16 Spuren × 128 Steps; Note, Instrument,
+  2 FX, Volume, Micromove; Länge zählt ab 0). `Project`: alle Patterns (`patterns`, Nummer → Pattern),
+  das gezeigte in `pat` (`select_pattern` schreibt es zurück), Song, Tempo, `step_div`, Spurnamen, 48 Instrumente.
+  Plugin-Zustand `PTVS` Version 2 (liest auch Version 1; Werte werden beim Laden begrenzt, kaputte Daten
+  abgelehnt, nichts geändert).
+- `src/ce_format.h/.cpp`: Dateiformate und Anzeige-Texte, aus der CE übernommen (Quelle steht oben in der Datei).
+  `read_pattern` (inkl. aller Umrechnungen alter Versionen), `write_pattern` (v6, noch ohne CRC),
+  `read_project_file` (Offsets im Namensraum `po`), `read_instrument_file`, `note_text`/`instr_text`/`fx_text`.
+- `src/project_io.h/.cpp`: liest einen Projektordner (nur lesen), `LoadReport` sammelt übersprungene Dateien.
+  Instrumente: `instrument_NN.mti` und `NN name.pti`; Patterns: `patterns/pattern_NN.mtp`.
+- `src/editor.cpp`: Fenster mit GDI, gezeichnet in Fenstergröße. Farben = `patternTrackerColors` aus
+  `core/source/Themes.cpp` der CE (Index im Kommentar). Schrift Roboto Mono, sonst Consolas; automatisch
+  die größte Größe 15…10 px, bei der alle Spuren passen. Zelle 17 Zeichen „C#4 M01 V100 P-50“.
+  Titelzeile mit Knöpfen Open, <, > (`btn_*`, Klick in `on_click`). Öffnen: `open_project` → `pick_folder`
+  (IFileOpenDialog mit FOS_PICKFOLDERS; im Test kommt der Ordner aus `PtvstTestInfo::open_dir`, kein Dialog). Passt das Pattern in die Höhe, steht es
+  oben (`top = 0`), sonst Cursor/Playhead in der Mitte wie am Tracker. Timer 30 ms zeichnet bei
+  Änderung neu. Mindestgröße 480×320, Standard 1520×820.
+- Tasten: `on_key(v, vk, ctrl, shift)` für WM_KEYDOWN und `onKeyDown` (VST3-Codes: 6 Esc, 11–14 Pfeile,
+  15/16 Bild, Modifier 1 Shift, 4/8 Strg; Zeichen 'o' + Strg = Öffnen, Strg+Bild = Pattern). BlissDaw gibt keine Tasten weiter; `take_focus_from_frame`
+  (beim Andocken und im Timer) holt den Fokus, wenn das Rahmenfenster ihn hat und nur PTVST enthält.
+- REC: `Instance::rec` (Atomic, nicht im Zustand gespeichert), Esc schaltet. Roter Rahmen `kRed` um Kopf und Raster.
+- `src/log.cpp`: `ptvst.log` neben dem Bundle, sonst `%LOCALAPPDATA%\PTVST`; `PTVST_LOG_DIR` überschreibt. Nie aus dem Audio-Thread loggen.
+- `tests/host_test.cpp`: lädt die DLL wie eine DAW. Gruppen factory, process, state, editor, files, project,
+  link, hardware, lifetime (`hardware` sendet einem echten Tracker nie etwas: ist einer da, klickt es nicht). `files` prüft die Formate direkt (ce_format/project_io sind mit in den Testhost gelinkt).
+- `third_party/vst3/vst3_c_api.h`: aus BlissDaw kopiert (SDK 3.8, MIT). `licenses/`: VST3 und CE, werden ins Bundle kopiert.
+
+## 3a. Menü (0.3.1, Wunsch: „wie in BlissDaw“)
+- In `src/editor.cpp`, selbst gezeichnet nach dem Vorbild `C:\Blissdaw\sources\src\gui_menu.c`: Titel FILE, EDIT,
+  PREFERENCES links in der Titelzeile (`mbar`), Klappmenü in `draw_menu` (zuletzt in `paint`, über allem),
+  Einträge aus `build_menu` (`MenuEntry`: Eintrag, Linie, Überschrift, Hinweis; Haken/Radio; grau = `dis`).
+  Aktionen `MenuAct` → `menu_action`. Maus: `menu_click` (vor allem anderen in `on_click`), `menu_mouse_move`
+  (Hover, Wechsel beim Überfahren der Titel), `SetCapture` solange offen (Klick daneben schließt).
+  Tasten: `menu_key` vor `on_key` (Pfeile, Enter/Leertaste, Esc); VST3-Codes 4 = Enter, 7 = Leertaste.
+- `build_menu` läuft in `paint` unter `in.lock`: darin nie `in.lock` nehmen (deshalb `has_folder` als Parameter).
+- Neu: `reload_project` (Strg + R), `load_folder` (gemeinsam mit „Open“), `open_in_shell` (Explorer/Log).
+- `src/settings.*`: globale Einstellungen `settings.ini` (`pad_feedback`, `arrow_repeat`) in `%LOCALAPPDATA%\PTVST`,
+  `PTVST_SETTINGS_DIR` überschreibt (die Tests setzen `sources\build\test`).
+- Testgruppe `menu` (Titel, Wechsel, Einträge, grau, Esc, Klick daneben, Tasten, Schrift, settings.ini, Reload).
+
+## 3c. Tracker-Fenster (0.4.0, Entscheidung: nachbauen)
+- `src/screens.*`: Zeichnen von Instrument Parameters (`draw_params`, Seite 0/1) und Sample Loader (`draw_loader`),
+  Datei-Browser wie CE `FileBrowser` kSamplesBrowser (`browse`, `browse_enter`, `browse_up`; Ordner zuerst, nur
+  .wav/.pti, ohne versteckte, „.“-Namen und „Workspace“; von „X:\“ geht „/..“ zur Laufwerksliste), `read_wav_info`,
+  `file_info`, Wert-Texte (`volume_text`/`send_text` mit den CE-Tabellen aus `src/ce_tables.h`).
+- `src/editor_ui.h`: Farben und `fill`/`text`/`frame`, gemeinsam für Editor und Fenster.
+- `editor.cpp`: `View::screen` (kScrPattern/kScrParams/kScrLoader), `set_screen`, `screen_key`, `screen_click`,
+  `screen_button` (Tracker-Tasten 0–7 unter dem Display), `loader_move/enter/back`, `update_info` (liest die Datei
+  nie im Paint). Tracker-Tasten: 22 Pattern, 8 Params (nochmal = Seite wechseln), 13 Sample Load; Encoder im Loader
+  bewegt die Auswahl, in Params noch nichts. Menü VIEW (4 Menüs jetzt: mbar[4]).
+- Instrument-Dateien: `ce::read_instrument_file(d, n, file_size, ...)` prüft wie `InstrumentFileValidation` und
+  übersetzt alte Versionen wie `mtVersionRecovery`. Offsets in `strInstrument` per `arm-none-eabi-g++ -S` aus
+  `mtStructs.h` ermittelt (sizeof 372, Datei 392). `project_io`: geladenes Instrument = aktiv, Name ohne „.wav“
+  (wie `WorkspaceProjectLoad`). DAW-Zustand jetzt Version 3 (Instrument-Werte, 32 Byte je Instrument).
+- Vergleich mit dem echten CE: Karte mit `ptemu-headless --make-card` aus `C:\PT-Emulator\sdcard\content` +
+  Projekt als `Workspace` gebaut (in `sources\build\screens\cardtest`), dann Params/Loader-Screenshots.
+
+## 3b. Hardware (Schritt 4)
+- Firmware: `sources\firmware\tracker-ce` = CE 1.2.0b aus `C:\PT-Emulator\sources\tracker-ce-main` (dort nichts
+  geändert), ohne Build-Ordner. Panel-Modus und Emulator-Befehle (`interfacePanel.cpp`, `interfaceRemote.cpp`)
+  entfernt, neu `core/interface/core/interfaceVst.cpp` (Protokoll steht oben in der Datei). Geändert:
+  `Platform.h` (`Usb::ClassType::kVst`, Tap mit Index + gedrückt), `Keys.cpp/.h` (Tap bekommt den umgerechneten
+  Index: Tasten 0–32 wie `interfaceDefs.h`, Pads 0–47), `ButtonsBaseImpl`, `EncoderImpl.cpp`, `UsbImpl.*`
+  (mk66 und imx), `usb_desc.c/.h` (`USB_CFG_VST`, 1209:0008, „PTVST“/„Tracker VST“), `interface.cpp/.h`,
+  `interfaceInputs.cpp` (Power beendet), `mtMidi.cpp` (im VST-Mode spielt eingehendes MIDI nichts, Kanal 2 =
+  Pad-Lichter), Menü *Config > USB > VST mode* (`configMenu.cpp`, `connfigMenuActions.cpp`).
+- Bauen: `powershell -ExecutionPolicy Bypass -File C:\PTVST\sources\build_firmware.ps1 [-Clean]` (nur Toolchain,
+  etwa 2 min, mit `-Clean` etwa 4 min). Ergebnis in `sources\build\firmware` und `C:\PTVST\Firmware`. Der Name muss
+  mit „PolyendTrac“ anfangen, auf „.ptf“ enden und darf höchstens 31 Zeichen haben (Bootloader, Dateifilter der CE).
+- Testen: `powershell -ExecutionPolicy Bypass -File C:\PTVST\sources\tests\firmware_test.ps1`
+  (`C:\PT-Emulator\ptemu-headless.exe`, je Fall eine Kopie von `C:\PT-Emulator\sources\build\reference\card.vhd`
+  in `sources\build\firmware_test`). Fälle: Menü + Taste/Pad/Encoder + Power; Befehle mit Pad-Lichtern und
+  Laufwerk; aus; abgelehnt. Der Emulator meldet Pad-Lichter als PWM-Wert (31 → 255, 10 → 33).
+- Protokoll kurz: PC → Tracker SysEx `F0 7D 50 56 <cmd> F7` (01 an, 02 aus, 03 Laufwerk auf, 04 zu, 05 Zustand);
+  Antwort Kanal 16 CC `0x60+cmd` = Status·8 + Flags (1 VST, 2 Laufwerk, 4 Karte), nach 05 noch CC `0x6F` = 1.
+  Antworten als CC statt SysEx, weil der Emulator SysEx der Firmware verschluckt und winmm Kurz-Nachrichten
+  einfacher liest. Tracker → PC: Kanal 1 Noten = Tasten, Kanal 2 = Pads, Kanal 3 CC 1 = Encoder (64 + Schritte,
+  4 je Raste). PC → Tracker: Kanal 2 Note an = Pad-Licht (Velocity 1–31), Note aus = aus, CC 123 = alle aus.
+- Plugin: `src/tracker_link.*` (eine Verbindung für den ganzen Prozess, `acquire`/`release` aus
+  `c_initialize`/`c_terminate`). Eigener Thread (MTA) alle 20 ms `step()`: Anschlüsse alle 500 ms suchen,
+  „Tracker VST“ öffnen, nach jedem Befehl 01–04 den Anschluss nach 300 ms schließen und frühestens nach 1 s
+  wieder öffnen, dann 05 fragen. Der normale Anschluss „Tracker“ wird nur kurz zum Senden von 01 geöffnet.
+  Laufwerk: Produkt „Tracker SD“ per `IOCTL_STORAGE_QUERY_PROPERTY`; vor 04/02 `FlushFileBuffers` +
+  `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME`, gesperrt bis der Tracker wieder da ist. AutoPlay:
+  `IQueryCancelAutoPlay` mit Class-Moniker im ROT, sagt nur für „Tracker SD“-Laufwerke nein.
+  `Backend` ist austauschbar: die Testgruppe `link` nimmt einen simulierten Tracker (`FakeTracker` in host_test.cpp).
+- Editor: Knöpfe „VST mode“/„Drive“ (`btn_vst`/`btn_drive`), Statuszeile `tracker_text`, Tracker-Tasten in
+  `on_tracker` (Pfeile mit Wiederholung, Shift, Rec, Encoder, Pattern + Encoder, Pads leuchten beim Drücken).
+
+## 4. Offene Punkte
+- **Schritt 4 nicht am echten Tracker geprüft.** Ungeprüft: die Firmware auf dem Gerät (nur Emulator), die echte
+  USB-Neuanmeldung unter Windows und das Wiederverbinden, die AutoPlay-Sperre, Laufwerk sperren/abmelden mit
+  echtem Laufwerk, der Name des MIDI-Anschlusses unter Windows (erwartet „Tracker VST“ bzw. „Tracker“), ob
+  BlissDaw die Anschlüsse selbst belegt. Der Emulator hat kein Laufwerk (kein SCSI) und zeigt kein SysEx der Firmware.
+- Mehrere PTVST-Instanzen teilen sich die Tracker-Ereignisse: der Editor, dessen Timer zuerst läuft, bekommt sie.
+- **Noch nie in einer echten DAW geladen.** Nur im eigenen Testhost geprüft. Seit 2026-12-18 nach
+  `C:\Program Files\Common Files\VST3\PTVST.vst3` installiert (auf Wunsch des Nutzers). Nach jedem Build
+  `sources\install_windows.ps1` (UAC, DAW vorher schließen). Das installierte Plugin loggt nach
+  `%LOCALAPPDATA%\PTVST\ptvst.log`. Die BlissDaw.cfg gehört dem Nutzer, nicht selbst ändern.
+- Nicht geprüft: Strg+Rad/Strg +/−/Strg+0 (Test kann `GetKeyState` nicht vorgeben), Fokus-Übernahme
+  und Esc in BlissDaw selbst (nur im Testhost), Hohe DPI (Schrift wächst mit `GetDpiForWindow`).
+- Der Playhead ist wie an der CE ein schwarzer Balken mit weichen Kanten, auf dem fast schwarzen Grund nur schwach zu sehen.
+- Der Ordner-Dialog (IFileOpenDialog) und die Fehlermeldung bei falschem Ordner sind nur von Hand zu prüfen,
+  der Test umgeht den Dialog.
+- Nicht nachgebaut: Mikro-Move/Volume-Ansicht der CE, Song-Ansicht, Tempo des Projekts als Vorgabe (es zählt das DAW-Tempo).
+- Kein Beispiel mit 12- oder 16-Spur-Dateien oder Projekt-Version 18 von einem echten Gerät; diese Fälle sind nur mit
+  selbst gebauten Dateien getestet.
+- `write_pattern` schreibt noch keine CRC (kommt mit Schritt 6, CRC-Verfahren der CE vorher nachsehen).
+
+## 5. Stolpersteine
+- In C++ ist `cond ? std::atomic<int> : int` mehrdeutig: Atomic erst in eine lokale Variable lesen.
+- `-municode` nicht für die DLL verwenden.
+- Testzähler in `ptvst_test_info` werden erst beim Zeichnen gesetzt: im Test erst `pixel_at`/`save_bmp`, dann lesen.
+- PowerShell 5.1: `Set-Content` zerstört UTF-8; Dateien mit `[IO.File]::WriteAllText` schreiben.
+- In der Pattern-Datei zeigt die CE `fx[1]` in der ersten FX-Spalte und `fx[0]` in der zweiten.
+- Alte Projekte (Version ≤ 9) setzen in der CE `padBoardRootNote` auf 24 zurück, bevor Patterns gelesen werden:
+  wichtig für die Beat-Slice-Umrechnung von Patterns ≤ v2.
+- `PtvstTestInfo` ist zwischen DLL und Testhost geteilt: neue Felder immer hinten anfügen und beide neu bauen.
+- Tests dürfen nie einen Dialog öffnen (hängt dann ewig): der Testhost setzt `no_dialogs = 1`, dann zeigt
+  `pick_folder` keinen Dialog und `open_in_shell` kein Fenster. Klicks in die Titelzeile treffen Menü/Knöpfe.
+- winmm: `midiOutReset` nicht beim Schließen benutzen (schickt „all notes off“ auf allen Kanälen an den Tracker).
+- `host_test.exe` linkt `tracker_link.cpp` direkt und hat ein eigenes `logf` (Zeilen in `g_link_log`), kein `log.cpp`.
+- Firmware-Bau: die Ausgabe ist riesig; in eine Datei umleiten und nur nach `error:` suchen.
+- In der CE haben manche Dateien CRLF, andere LF: beim Ersetzen per Skript beides beachten.
+- PowerShell: deutsche Anführungszeichen „…“ gelten dort als Stringgrenzen; Texte damit mit dem Edit-Werkzeug ändern.
+# Stand 0.5.0
+
+Die Aufgaben aus `aufgaben.md.txt` sind in `src/editor.cpp`, `src/recorder.*` und `src/project_export.cpp` umgesetzt. Der Export erzeugt Tracker-Ordner, WAV-Samples und einfache WAV-Spuren. Der Renderer unterstützt noch keine Tracker-FX, Hüllkurven oder Schleifen. Der Recorder erhält Audio über den VST-Eingang. ASIO und Wave werden in der DAW geroutet. Direkte Geräteauswahl im Plugin fehlt.
+
+`sources/patcher.ps1` erstellt lokale Pakete und sichert vorhandene Dateien vor dem Kopieren. Es führt keine Paketdateien aus. Für geänderten C++-Code ist ein Build nötig. Vorherige Dateien liegen in `sources/backup/2026-12-20_menu_song_import`.
+
+Offen sind die Prüfung des Exports auf einem echten Tracker, das Audio-Routing in der DAW und die volle Wiedergabe mit Tracker-Effekten. Die installierte Kopie wurde für diesen Stand noch nicht ersetzt.
+# Aktueller Stand 0.6.0 · Audio
+
+- `src/audio_engine.*` rendert acht Sample-Spuren und bis zu 16 Live-Noten.
+  Die Wiedergabe folgt Position und Tempo der DAW. Im Song-Fenster gilt die Songliste.
+- `src/ce_gain.h` enthält die CE-Lautstärketabelle unter der beiliegenden CE-Lizenz.
+  `project_export.cpp` lädt WAV/PTI als Stereo-PCM. Der Editor veröffentlicht
+  unveränderliche Projektdaten außerhalb des Audiocallbacks.
+- Unterstützt sind Tuning, Sample-Grenzen, einfache Schleifen, Panorama, Lautstärke,
+  einfache Filter, Bit-Tiefe, Overdrive und Volume/Pan-FX. Das ist noch keine vollständige
+  CE-Engine. Hüllkurven, LFOs, Delay/Reverb, weitere FX, Slice/Granular/Wavetable und Synths fehlen.
+- Build mit 0 Warnungen. Klang und Routing in einer echten DAW sowie der Vergleich zur CE
+  sind noch offen. Sample-Dateien bleiben über Pfade verknüpft.
+
+# Stand 0.6.1
+
+WAV-Import verwendet 0 dB (CE-Index 50). PTI behält seine gespeicherten Werte.
+PC-Notentasten spielen das ausgewählte Instrument in allen Zusatzfenstern.
+REC schreibt nur im Pattern. Vorherige Dateien liegen in
+`sources/backup/2026-12-20_import_volume_keys`.
+
+# Stand 0.7.0
+
+- Standardzoom für neue Instanzen: 18 px. Gespeicherter Zoom bleibt erhalten.
+- Doppelklick zentriert Instrumentbalken oder den ausgewählten Sample-Marker.
+- Audio: CE-Envelope/LFO-Daten werden aus Instrumentdateien gelesen und im DAW-State
+  Version 6 gespeichert. Amp, Pan und Cutoff nutzen vereinfachte ADSR/LFO-Verläufe.
+- Stereo-Delay und einfacher Reverb nutzen Instrument-Sends. Resonante Filter und
+  zusätzliche Step-FX sind implementiert. Die Effekte sind Annäherungen an die CE.
+- Offen bleiben unter anderem Granular/Wavetable, Synths, komplexe FX und Klangvergleich
+  in einer DAW. Frühere Dateien liegen unter `sources/backup/2026-12-20_audio_ui_followup`.
+
+# Stand 0.7.1
+
+Filterliste per Maus wählbar, Hoch/Runter folgt der sichtbaren Liste. Filterwerte
+werden bei gehaltenen Stimmen aus dem neuen Snapshot übernommen. WAV-Import
+setzt Cutoff auf 1.0. Build ohne Warnungen, installiert. DAW-Klangprüfung steht aus.
+
+# Stand 0.7.2
+
+Overdrive, Bit-Tiefe und Sends werden für aktive Stimmen beim neuen Snapshot
+aktualisiert. Overdrive und Sends werden kurz geglättet. Leertaste steuert
+lokale Wiedergabe ab Cursor/Songposition. Bei laufendem Host wird PTVST stumm
+oder wieder hörbar. Lokale Wiedergabe benötigt laufende Audiobearbeitung des Hosts.
+Build ohne Warnungen. Vorherige Quellen liegen in
+`sources/backup/2026-12-20_live_fx_transport`.
+
