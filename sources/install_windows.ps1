@@ -7,7 +7,9 @@
 $ErrorActionPreference = 'Stop'
 $bundle = Join-Path (Split-Path $PSScriptRoot -Parent) 'PTVST.vst3'
 $dest = 'C:\Program Files\Common Files\VST3'
-$cmd = "Copy-Item -LiteralPath '$bundle' -Destination '$dest\' -Recurse -Force"
+# PTVST_<version>.vst3 inside the installed bundle goes away first: the DAW would load that one instead.
+$old = Join-Path $dest "PTVST.vst3\Contents\x86_64-win\PTVST_*.vst3"
+$cmd = "if (Test-Path '$old') { Remove-Item -Path '$old' -Force -ErrorAction Stop }; Copy-Item -LiteralPath '$bundle' -Destination '$dest\' -Recurse -Force"
 $p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile', '-Command', $cmd
 $src = Get-Item (Join-Path $bundle 'Contents\x86_64-win\PTVST.vst3')
 $dst = Get-Item (Join-Path $dest 'PTVST.vst3\Contents\x86_64-win\PTVST.vst3') -ErrorAction SilentlyContinue

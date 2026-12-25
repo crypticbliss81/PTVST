@@ -80,6 +80,7 @@ struct PtvstTestInfo {
     int btn_step[4];        // title bar: steps after a note
     int fill, fill_place, fill_box[4], fill_col[8][4], fill_tab[6][4], fill_sel[6], fill_count[6], fill_top[6], fill_row[2];   // Fill; first row: y, height
     int pick, pick_sel, pick_count, pick_top, pick_box[4], pick_row[2];   // list of Alt / AltGr: 0 none, 1 Fx1, 2 Fx2, 3 instruments; first row: y, height
+    int drop_track;         // track a dragged MIDI file would go to, -1 none
 };
 
 namespace ptv {

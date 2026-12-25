@@ -15,8 +15,8 @@ PTVST is free. It is an independent project and not affiliated with or endorsed 
 - **Instruments:** 48 slots with one-shot, loop, slice, beat slice, wavetable and granular playback, filters, envelopes and LFOs.
 - **Sample editor:** 17 effects, among them time stretch, compressor, EQ, delay and bitcrusher. Your original files are never changed.
 - **Song mode, mixer and performance effects,** operated like on the Tracker.
-- **In the DAW:** follows tempo and position, sends the MIDI tracks to the host, and offers seven extra stereo outputs.
-- **Import:** MOD, IT, MTP, PTI, MTI and WAV, also by drag and drop.
+- **In the DAW:** follows tempo and position, sends the MIDI tracks to the host, and offers a separate stereo output for each of the eight sample tracks. Switch them on in your DAW; until then all tracks play on Main. Delay and reverb always play on Main.
+- **Import:** MOD, IT, MTP, PTI, MTI and WAV, also by drag and drop. Drop a MIDI file on a track to replace its notes.
 - **Export:** Tracker project, instruments (PTI), samples, stems and a full song mixdown (WAV).
 
 | Song mode | Mixer | Sample slices |
@@ -29,9 +29,11 @@ You need 64-bit Windows and, for the plugin, a DAW that loads VST3 instruments.
 
 ### Plugin
 
-1. Download [`PTVST_0.37.1.vst3`](vst3/PTVST_0.37.1.vst3).
+1. Download [`PTVST_0.39.1.vst3`](vst3/PTVST_0.39.1.vst3).
 2. Close your DAW and copy the file to `C:\Program Files\Common Files\VST3`. Remove any older PTVST version there.
 3. Start the DAW, rescan the plugins if necessary, and add **PTVST** as an instrument.
+
+To mix the tracks separately, switch on the extra outputs in your DAW. In Studio One, open the console, show the instrument list and click the name **PTVST**.
 
 ### Standalone app
 
@@ -71,6 +73,8 @@ Keep a backup of your projects. PTVST is still under development.
 | `F8` | Project config |
 | `F9` | Song mode |
 
+In a DAW, click the PTVST window first. `F1` to `F9` then go to PTVST instead of the DAW.
+
 ## Using the Tracker as a controller
 
 This part is optional. The included firmware is Tracker CE 1.2.0b with an added **VST mode**. In this mode, the buttons, pads and encoder of the Tracker control PTVST over USB. The Tracker sends no audio in VST mode.
@@ -88,6 +92,8 @@ To go back, install another firmware the same way. If the Tracker no longer star
 
 ## Known limits
 
+- Studio One does not pass on clips dragged from the arrangement to plugin windows. Export the clip as a MIDI file and drop that on a track.
+- A track plays one note at a time. Of a chord in a MIDI file, only the highest note is kept.
 - The audio engine follows the Tracker CE closely in many places, but does not sound identical.
 - The synth engines of the Tracker CE are not included.
 - Module import reads up to 8 tracks. Arpeggio, vibrato, volume slides and compressed IT samples are skipped. XM and S3M files are not supported.

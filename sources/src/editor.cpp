@@ -4,6 +4,8 @@
 // Colors are the CE default theme (core/source/Themes.cpp, patternTrackerColors).
 // Like the Tracker, the cursor row (or the playhead while playing) stays in the middle.
 #include "editor.h"
+#include "drop_target.h"
+#include "midi_import.h"
 #include "song_screen.h"
 #include "ce_format.h"
 #include "editor_ui.h"
@@ -88,11 +90,23 @@ enum MenuAct {
 enum { kScrPattern, kScrParams, kScrLoader, kScrSong, kScrRecorder, kScrSample,
        kScrEnvelopes, kScrMixer, kScrPerformance, kScrConfig, kScrPlayback };
 
+struct View;
+struct Dropped final : DropHandler {     // files dragged onto the window
+    View *v = nullptr;
+    bool added = false;
+    int track = -1;                      // the track they would go to, -1 = none
+    bool over(POINT at, bool midi) override;
+    void leave() override;
+    void drop(POINT at, std::vector<std::wstring> files, std::vector<MidiBytes> midi) override;
+};
+constexpr UINT kMsgFiles = WM_APP + 71;  // wp: std::vector<std::wstring> *, files dropped
+
 struct View {
     const Steinberg_IPlugViewVtbl *vtbl;
     std::atomic<int> refs{1};
     EditorOwner own;
     HWND hwnd = nullptr;
+    Dropped dropped;
     Steinberg_IPlugFrame *frame = nullptr;
     int w = 1520, h = 820;
     int zoom = 0;                    // font px, 0 = automatic
@@ -755,6 +769,9 @@ void paint(View *v, HDC target)
         // more tracks to the left / right
         if (v->first_track > 0) fill(dc, L.num_w, hy, 3, L.head_h, kRed);
         if (v->first_track + L.vis_tracks < n) fill(dc, L.num_w + L.vis_tracks * L.track_w - 3, hy, 3, L.head_h, kRed);
+        // the track a dragged MIDI file would go to
+        if (const int i = v->dropped.track - v->first_track; v->dropped.track >= 0 && i >= 0 && i < L.vis_tracks)
+            frame(dc, {L.num_w + i * L.track_w, hy, L.num_w + (i + 1) * L.track_w, hy + L.head_h + L.rows * L.row_h}, 3, kMenuMark);
         // record mode: red frame around the whole tracker field (track header + grid)
         if (in.rec) {
             int th = L.char_w / 3 > 2 ? L.char_w / 3 : 2;
@@ -844,6 +861,7 @@ void paint(View *v, HDC target)
     ti.top = v->top;
     ti.rec = in.rec;
     ti.pattern = pr.pattern;
+    ti.drop_track = v->dropped.track;
     ti.track_count = n;
     ti.btn_vst[0] = v->btn_vst.left; ti.btn_vst[1] = v->btn_vst.top;
     ti.btn_vst[2] = v->btn_vst.right; ti.btn_vst[3] = v->btn_vst.bottom;
@@ -4091,7 +4109,7 @@ std::wstring pick_folder(View *v, bool *test, const wchar_t *title)
 }
 
 void load_folder(View *v, const std::wstring &dir, bool test);
-void take_files(View *v, const std::vector<std::wstring> &files, bool asked);
+void take_files(View *v, const std::vector<std::wstring> &files, bool asked, int track = -1);
 
 struct FileType { const wchar_t *name, *spec; };
 
@@ -4154,7 +4172,7 @@ void open_project(View *v)
 
 void import_files(View *v, int act)
 {
-    static const FileType all[] = {{L"All files PTVST can import", L"*.mod;mod.*;*.it;*.mtp;*.pti;*.mti;*.wav"}, {L"Modules (*.mod, *.it)", L"*.mod;mod.*;*.it"},
+    static const FileType all[] = {{L"All files PTVST can import", L"*.mod;mod.*;*.it;*.mtp;*.pti;*.mti;*.wav;*.mid;*.midi"}, {L"Modules (*.mod, *.it)", L"*.mod;mod.*;*.it"},
                                    {L"Tracker patterns (*.mtp)", L"*.mtp"}, {L"Tracker instruments (*.pti, *.mti)", L"*.pti;*.mti"}, {L"Samples (*.wav)", L"*.wav"}};
     static const wchar_t *const title[] = {L"Import: module, pattern, instrument or sample", L"Import a module as a new project", L"Import patterns",
                                            L"Import instruments", L"Import samples"};
@@ -4286,10 +4304,82 @@ bool import_pattern(View *v, const std::wstring &path, std::string &err)
     return true;
 }
 
-// Files from a dialog or dropped on the window. asked: the user already agreed that the project shown goes away.
-void take_files(View *v, const std::vector<std::wstring> &files, bool asked)
+// The track of the pattern at this place of the window, -1 = none
+int track_at(const View *v, int x, int y)
+{
+    const Layout &L = v->L;
+    if (v->screen != kScrPattern || L.track_w <= 0 || x < L.num_w || y < L.top_h || y >= L.grid_top + L.rows * L.row_h) return -1;
+    const int i = (x - L.num_w) / L.track_w;
+    return i < L.vis_tracks ? v->first_track + i : -1;
+}
+
+// Notes of MIDI files into the pattern shown, from this track on. No message boxes: the program the files are
+// dragged from waits until this is done.
+void take_midi(View *v, const std::vector<MidiBytes> &files, int track)
+{
+    if (files.empty()) return;
+    if (track < 0) { say(v, "Drop MIDI files on a track of the pattern", true); return; }
+    drop_stale_undo(v);
+    std::vector<MidiPart> parts;
+    std::string failed;
+    for (const MidiBytes &f : files) {
+        std::vector<MidiPart> more;
+        std::string err;
+        if (f.second.empty()) err = "Cannot read the file.";
+        else if (read_midi(f.second.data(), f.second.size(), more, err)) for (MidiPart &p : more) parts.push_back(std::move(p));
+        if (!err.empty()) failed += (failed.empty() ? "" : ", ") + to_utf8(f.first) + ": " + err;
+    }
+    if (parts.empty()) { say(v, "Not imported: " + failed, true); return; }
+    Instance &in = *v->own.inst;
+    MidiReport rep;
+    {
+        std::lock_guard<std::mutex> g(in.lock);
+        Project &p = in.project;
+        track = std::min(track, p.trackCount - 1);
+        remember(v, p);
+        rep = place_midi(parts, p, track, v->cur_instr);
+        in.pattern_length = p.pat.length();
+        in.project_rev++;
+    }
+    v->late.clear();
+    v->selecting = false;
+    v->cur_track = track; v->cur_col = 0; v->cur_row = 0;
+    set_screen(v, kScrPattern, -1);
+    std::string s = std::to_string(rep.notes) + (rep.notes == 1 ? " note" : " notes") + " on track " + std::to_string(track + 1);
+    if (rep.tracks > 1) s += "-" + std::to_string(track + rep.tracks);
+    if (rep.length) s += ", pattern now " + std::to_string(rep.length) + " steps";
+    std::string lost;
+    auto left = [&](int n, const char *why) { if (n) lost += (lost.empty() ? "" : ", ") + std::to_string(n) + " " + why; };
+    left(rep.chords, "of chords");
+    left(rep.close, "in the same step");
+    left(rep.late, "after step 128");
+    left(rep.range, "out of range");
+    left(rep.missing, rep.missing == 1 ? "part without a track" : "parts without a track");
+    if (!lost.empty()) s += ". Left out: " + lost;
+    if (!failed.empty()) s += ". Not imported: " + failed;
+    say(v, s, !failed.empty() || !rep.notes);
+}
+
+bool Dropped::over(POINT at, bool midi)
+{
+    const int now = midi ? track_at(v, at.x, at.y) : -1;
+    if (now != track) { track = now; redraw(v); }
+    return !midi || now >= 0;
+}
+void Dropped::leave() { if (track >= 0) { track = -1; redraw(v); } }
+void Dropped::drop(POINT at, std::vector<std::wstring> files, std::vector<MidiBytes> midi)
+{
+    take_midi(v, midi, track_at(v, at.x, at.y));
+    if (files.empty()) return;           // these may ask something: only after the drop is over
+    auto *list = new std::vector<std::wstring>(std::move(files));
+    if (!PostMessageW(v->hwnd, kMsgFiles, (WPARAM)list, 0)) delete list;
+}
+
+// Files from a dialog or dropped on the window. track: for MIDI files, -1 = the one of the cursor. asked: the user already agreed that the project shown goes away.
+void take_files(View *v, const std::vector<std::wstring> &files, bool asked, int track)
 {
     std::string failed;
+    std::vector<MidiBytes> midi;
     int done = 0;
     bool silent = false;
     for (const std::wstring &path : files) {
@@ -4303,6 +4393,11 @@ void take_files(View *v, const std::vector<std::wstring> &files, bool asked)
             else load_folder(v, path.substr(0, path.size() - name.size() - 1), test_info().no_dialogs != 0);
             return;
         }
+        if (is_midi_name(path)) {
+            midi.push_back({name, {}});
+            read_bytes(path, midi.back().second);
+            continue;
+        }
         std::string err;
         const size_t dot = name.find_last_of(L'.');
         if (dot != std::wstring::npos && !_wcsicmp(name.c_str() + dot, L".mtp")) {
@@ -4311,6 +4406,7 @@ void take_files(View *v, const std::vector<std::wstring> &files, bool asked)
         failed += "\n" + to_utf8(name) + (err.empty() ? "" : ": " + err);
     }
     if (done && !silent) say(v, std::to_string(done) + (done == 1 ? " instrument" : " instruments") + " imported", false);
+    take_midi(v, midi, track < 0 ? v->cur_track : track);
     if (!failed.empty()) tell(v, false, "Not imported:" + failed);
 }
 void load_folder(View *v, const std::wstring &dir, bool test)
@@ -5485,6 +5581,64 @@ void record_note(View *v, int pitch, int row, int slot)
     redraw(v);
 }
 
+// A DAW takes the function keys for itself before its plugin windows see them (Studio One: F1 = help). While the
+// keyboard is in the editor F1 to F9 choose its screens. Alone, with Ctrl, Shift or Alt they stay with the DAW.
+struct KeyHooks { HHOOK keyboard = nullptr, message = nullptr; std::vector<HWND> windows; } g_hooks;     // window thread only
+
+View *function_key_view()
+{
+    const HWND f = GetFocus();
+    if (!f || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_SHIFT) < 0 || GetKeyState(VK_MENU) < 0) return nullptr;
+    for (HWND w : g_hooks.windows) {
+        bool ours = f == w;
+        if (!ours && IsChild(f, w) && IsWindowVisible(w)) {      // the focus is on the DAW's frame around the editor, not on its main window
+            RECT a, b;
+            GetWindowRect(GetAncestor(w, GA_ROOT), &a); GetWindowRect(w, &b);
+            ours = (a.right-a.left) - (b.right-b.left) < 120 && (a.bottom-a.top) - (b.bottom-b.top) < 240;
+        }
+        if (ours) return (View *)GetWindowLongPtrW(w, GWLP_USERDATA);
+    }
+    return nullptr;
+}
+bool take_function_key(WPARAM vk, bool down, bool act)
+{
+    if (vk < VK_F1 || vk > VK_F9) return false;
+    View *v = function_key_view();
+    if (!v) return false;
+    if (down && act) { log_first_key(v, "hook"); on_key(v, (int)vk, false, false); }
+    return true;
+}
+LRESULT CALLBACK keyboard_hook(int code, WPARAM wp, LPARAM lp)
+{
+    if (code >= 0 && take_function_key(wp, !(lp & (1LL << 31)), code == HC_ACTION)) return 1;
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+LRESULT CALLBACK message_hook(int code, WPARAM wp, LPARAM lp)       // keys that were posted
+{
+    MSG *m = (MSG *)lp;
+    if (code == HC_ACTION && wp == PM_REMOVE && (m->message == WM_KEYDOWN || m->message == WM_KEYUP) && take_function_key(m->wParam, m->message == WM_KEYDOWN, true)) m->message = WM_NULL;
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+void hook_keys(HWND w)
+{
+    if (g_hooks.windows.empty()) {
+        g_hooks.keyboard = SetWindowsHookExW(WH_KEYBOARD, keyboard_hook, nullptr, GetCurrentThreadId());
+        g_hooks.message = SetWindowsHookExW(WH_GETMESSAGE, message_hook, nullptr, GetCurrentThreadId());
+    }
+    g_hooks.windows.push_back(w);
+}
+void unhook_keys(HWND w)
+{
+    auto &l = g_hooks.windows;
+    const auto at = std::find(l.begin(), l.end(), w);
+    if (at == l.end()) return;
+    l.erase(at);
+    if (!l.empty()) return;
+    if (g_hooks.keyboard) UnhookWindowsHookEx(g_hooks.keyboard);
+    if (g_hooks.message) UnhookWindowsHookEx(g_hooks.message);
+    g_hooks.keyboard = g_hooks.message = nullptr;
+}
+
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     View *v = (View *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -5495,7 +5649,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
     }
     case WM_CREATE:
-        DragAcceptFiles(hwnd, TRUE);
+        DragAcceptFiles(hwnd, TRUE);             // when the drop target below cannot be had
+        if (v) { v->dropped.v = v; v->dropped.added = drop_target_add(hwnd, &v->dropped); }
+        if (v && !v->own.host) hook_keys(hwnd);      // not in PTVST.exe, it gets its keys
         for (Instance::NoteEvent old; v && v->own.inst->pop_note(old);) {}     // played while no window was open
         SetTimer(hwnd, 1, 30, nullptr);
         test_info().windows_alive++;
@@ -5503,6 +5659,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         if (v) { v->own.inst->editor_part = -1; release_keys(v); release_pads(v); stop_preview(v); if (v->screen == kScrPerformance) end_performance(v); }
         DragAcceptFiles(hwnd, FALSE);
+        unhook_keys(hwnd);
+        if (v && v->dropped.added) { drop_target_remove(hwnd); v->dropped.added = false; }
         KillTimer(hwnd, 1);
         test_info().windows_alive--;
         return 0;
@@ -5515,8 +5673,19 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             std::vector<wchar_t> path((size_t)n + 1);
             if (DragQueryFileW(drop, i, path.data(), n + 1)) files.push_back(path.data());
         }
+        POINT at{};
+        DragQueryPoint(drop, &at);
         DragFinish(drop);
-        if (v) take_files(v, files, false);
+        const int track = v ? track_at(v, at.x, at.y) : -1;
+        const bool midi = std::any_of(files.begin(), files.end(), is_midi_name);
+        if (v && midi && track < 0) say(v, "Drop MIDI files on a track of the pattern", true);
+        else if (v) take_files(v, files, false, track);
+        return 0;
+    }
+    case kMsgFiles: {
+        std::vector<std::wstring> *files = (std::vector<std::wstring> *)wp;
+        if (v && files) take_files(v, *files, false);
+        delete files;
         return 0;
     }
     case WM_ERASEBKGND:

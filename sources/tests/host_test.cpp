@@ -11,6 +11,9 @@
 #include "../src/pattern_fill.h"
 #include "../src/model.h"
 #include "../src/module_import.h"
+#include "../src/midi_import.h"
+#include <ole2.h>
+#include <shlobj.h>
 #include "../src/transport.h"
 #include "../src/project_io.h"
 #include "../src/screens.h"
@@ -302,7 +305,7 @@ static void grp_process()
               (flags & Steinberg_Vst_IProcessContextRequirements_Flags_kNeedProjectTimeMusic), "tempo requirements");
         r->lpVtbl->release(r);
     }
-    CHECK(in.comp->lpVtbl->getBusCount(in.comp, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kOutput) == 8, "audio out buses");
+    CHECK(in.comp->lpVtbl->getBusCount(in.comp, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kOutput) == 9, "audio out buses");
     CHECK(in.comp->lpVtbl->getBusCount(in.comp, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kInput) == 1, "audio in buses");
     CHECK(in.comp->lpVtbl->getBusCount(in.comp, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kInput) == 1, "event in buses");
     CHECK(in.comp->lpVtbl->getBusCount(in.comp, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kOutput) == 1, "event out buses");
@@ -432,6 +435,59 @@ static void grp_audio()
     double main_energy = 0, aux_energy = 0;
     for (int i = 0; i < 512; ++i) { main_energy += l[i]*l[i]; aux_energy += al[i]*al[i]; }
     CHECK(main_energy > 0 && aux_energy > 0, "main %.3f aux %.3f", main_energy, aux_energy);
+    {   // every track on its own output: Main, Track 2 to 8, Track 1
+        ptv::Project all;
+        for (int t = 0; t < 8; ++t) {
+            all.instrument[t] = inst;
+            auto &step = all.pat.track[t].step[0]; step.note = 48; step.instrument = (uint8_t)t;
+            all.mix[t].volume = (uint8_t)(30 + t*10);   // told apart by their level
+        }
+        const auto audio = Steinberg_Vst_MediaTypes_kAudio; const auto output = Steinberg_Vst_BusDirections_kOutput;
+        static float buf[9][2][512]; double got[9]{}, alone[8]{};
+        // only: this track's output alone is on, -1 = all of them, -2 = none
+        auto play = [&](int only, double (&energy)[9]) {
+            Inst x = open_inst();
+            Stream st = make_stream(ptv::save_state(all, ptv::EditorPrefs{}));
+            CHECK(x.comp->lpVtbl->setState(x.comp, IBS(st)) == OK, "tracks state");
+            Steinberg_Vst_SpeakerArrangement arr[9]; for (auto &a : arr) a = Steinberg_Vst_SpeakerArr_kStereo;
+            CHECK(x.proc->lpVtbl->setBusArrangements(x.proc, nullptr, 0, arr, 9) == OK, "nine outputs refused");
+            start_inst(x);
+            float *chan[9][2]; Steinberg_Vst_AudioBusBuffers bus[9]{};
+            for (int b = 0; b < 9; ++b) {
+                int track = b == 8 ? 0 : b;
+                if (b) x.comp->lpVtbl->activateBus(x.comp, audio, output, b, only == -1 || only == track);
+                for (int c = 0; c < 2; ++c) { chan[b][c] = buf[b][c]; for (float &v : buf[b][c]) v = 9; }
+                bus[b].numChannels = 2; bus[b].Steinberg_Vst_AudioBusBuffers_channelBuffers32 = chan[b];
+            }
+            Steinberg_Vst_ProcessContext at = ctx; at.projectTimeMusic = 0;
+            Steinberg_Vst_ProcessData pd{};
+            pd.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+            pd.numSamples = 512; pd.numOutputs = 9; pd.outputs = bus; pd.processContext = &at;
+            CHECK(x.proc->lpVtbl->process(x.proc, &pd) == OK, "tracks process");
+            for (int b = 0; b < 9; ++b) {
+                energy[b] = 0; for (float v : buf[b][0]) energy[b] += v*v;
+                CHECK((bus[b].silenceFlags == 3) == (energy[b] == 0), "output %d: silence flags %llu, energy %.3f", b, (unsigned long long)bus[b].silenceFlags, energy[b]);
+            }
+            close_inst(x);
+        };
+        play(-1, got);
+        CHECK(got[0] == 0, "all tracks on their own: main %.3f", got[0]);
+        for (int t = 0; t < 8; ++t) {
+            double one[9]; play(t, one);
+            int b = t ? t : 8; alone[t] = one[b];
+            CHECK(one[0] > 0 && one[b] > 0 && std::fabs(one[b]-got[b]) < 1e-6*got[b], "track %d: main %.3f own %.3f, with all %.3f", t+1, one[0], one[b], got[b]);
+            for (int o = 1; o < 9; ++o) if (o != b) CHECK(one[o] == 0, "track %d also on output %d", t+1, o);
+            if (t) CHECK(alone[t] > alone[t-1]*1.02, "track %d is not on its output: %.3f after %.3f", t+1, alone[t], alone[t-1]);
+            Steinberg_Vst_BusInfo info{}; char want[16], name[16]{}; snprintf(want, sizeof want, "Track %d", t+1);
+            in.comp->lpVtbl->getBusInfo(in.comp, audio, output, b, &info);
+            CHECK(info.busType == Steinberg_Vst_BusTypes_kMain && !(info.flags & Steinberg_Vst_BusInfo_BusFlags_kDefaultActive), "output %d: type %d, flags %u", b, (int)info.busType, (unsigned)info.flags);
+            for (int i = 0; i < 15 && info.name[i]; ++i) name[i] = (char)info.name[i];
+            CHECK(!strcmp(name, want), "output %d is called '%s', not '%s'", b, name, want);
+        }
+        play(-2, got);
+        CHECK(got[0] > 0, "no extra outputs: main %.3f", got[0]);
+        for (int b = 1; b < 9; ++b) CHECK(got[b] == 0, "output %d is off: %.3f", b, got[b]);
+    }
     CHECK(events.events.size() == 3, "chord note-ons %zu", events.events.size());
     ctx.state &= ~Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying;
     ctx.projectTimeMusic = 0;
@@ -744,6 +800,24 @@ static void grp_editor()
         CHECK(g_info()->rec == 1, "Esc through onKeyDown");
         v->lpVtbl->onKeyDown(v, 0, 6, 0);
         CHECK(v->lpVtbl->onKeyDown(v, 0, 99, 0) == Steinberg_kResultFalse, "unknown key taken");
+    }
+    {   // F1 to F9 before the host sees them, only while the editor has the keyboard
+        auto host_gets = [&](HWND to, WPARAM vk) {
+            bool seen = false;
+            PostMessageW(to, WM_KEYDOWN, vk, 1); PostMessageW(to, WM_KEYUP, vk, 0xC0000001);
+            MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { if (m.message == WM_KEYDOWN) seen = true; else DispatchMessageW(&m); }
+            pixel_at(child, 1280, 720, 0, 0);
+            return seen;
+        };
+        SetFocus(child);
+        CHECK(!host_gets(child, VK_F6) && g_info()->screen != 0, "F6: screen %d", g_info()->screen);
+        CHECK(!host_gets(child, VK_F1) && g_info()->screen == 0, "F1: screen %d", g_info()->screen);
+        CHECK(host_gets(child, VK_F11), "F11 stays with the host");
+        HWND apart = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        SetFocus(apart);
+        CHECK(host_gets(apart, VK_F6) && g_info()->screen == 0, "F6 in another window: screen %d", g_info()->screen);
+        DestroyWindow(apart);
+        SetFocus(child);
     }
     // focus: taken from the bare frame window, not from a frame with other controls
     {
@@ -4319,8 +4393,120 @@ static std::vector<uint8_t> test_it(bool packed)
     for (int i = 0; i < 1000; i++) le(0x400 + (size_t)i*2, (uint32_t)(i*20), 2);
     return f;
 }
+// One MIDI file: each track is a list of {quarter, on?, pitch, velocity, channel}, 96 ticks a quarter
+struct MidiEv { double at; bool on; int pitch, velocity, channel; };
+static std::vector<uint8_t> test_midi(const std::vector<std::vector<MidiEv>> &tracks)
+{
+    std::vector<uint8_t> f = {77, 84, 104, 100, 0, 0, 0, 6, 0, 1, 0, (uint8_t)tracks.size(), 0, 96};
+    for (const auto &t : tracks) {
+        std::vector<uint8_t> b = {0, 0xFF, 3, 2, 65, 66};         // a name
+        int now = 0, status = 0;
+        for (const MidiEv &e : t) {
+            const int at = (int)std::lround(e.at*96), d = at-now; now = at;
+            if (d > 16383) b.push_back((uint8_t)(d >> 14 | 128));
+            if (d > 127) b.push_back((uint8_t)((d >> 7 & 127) | 128));
+            b.push_back((uint8_t)(d & 127));
+            const int st = 0x90 | e.channel;                      // off = velocity 0, running status
+            if (st != status) b.push_back((uint8_t)st);
+            status = st;
+            b.push_back((uint8_t)e.pitch); b.push_back((uint8_t)(e.on ? e.velocity : 0));
+        }
+        for (int x : {0, 0xFF, 0x2F, 0}) b.push_back((uint8_t)x);
+        for (int x : {77, 84, 114, 107}) f.push_back((uint8_t)x);
+        for (int s : {24, 16, 8, 0}) f.push_back((uint8_t)(b.size() >> s));
+        f.insert(f.end(), b.begin(), b.end());
+    }
+    return f;
+}
+
+// What a program offers while dragging: paths, or one file with its content only
+struct DragData final : IDataObject {
+    std::vector<std::pair<FORMATETC, std::vector<uint8_t>>> has;
+    void add(UINT format, LONG index, const void *d, size_t n) { has.push_back({{(CLIPFORMAT)format, nullptr, DVASPECT_CONTENT, index, TYMED_HGLOBAL}, std::vector<uint8_t>((const uint8_t *)d, (const uint8_t *)d + n)}); }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **o) override { *o = nullptr; return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC *f, STGMEDIUM *m) override
+    {
+        for (auto &h : has) if (h.first.cfFormat == f->cfFormat && h.first.lindex == f->lindex && (f->tymed & TYMED_HGLOBAL)) {
+            *m = {}; m->tymed = TYMED_HGLOBAL; m->hGlobal = GlobalAlloc(GMEM_MOVEABLE, h.second.size());
+            memcpy(GlobalLock(m->hGlobal), h.second.data(), h.second.size()); GlobalUnlock(m->hGlobal);
+            return S_OK;
+        }
+        return DV_E_FORMATETC;
+    }
+    HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC *, STGMEDIUM *) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC *) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC *, FORMATETC *) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetData(FORMATETC *, STGMEDIUM *, BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD, IEnumFORMATETC **e) override
+    {
+        std::vector<FORMATETC> l; for (auto &h : has) l.push_back(h.first);
+        return SHCreateStdEnumFmtEtc((UINT)l.size(), l.data(), e);
+    }
+    HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC *, DWORD, IAdviseSink *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA **) override { return E_NOTIMPL; }
+};
+static std::vector<uint8_t> drop_files(const std::vector<std::wstring> &paths, POINT at)
+{
+    std::wstring all;
+    for (const std::wstring &p : paths) { all += p; all.push_back(0); }
+    all.push_back(0);
+    DROPFILES d{}; d.pFiles = sizeof d; d.pt = at; d.fWide = TRUE;
+    std::vector<uint8_t> b(sizeof d + all.size()*2);
+    memcpy(b.data(), &d, sizeof d); memcpy(b.data() + sizeof d, all.data(), all.size()*2);
+    return b;
+}
+
+static void midi_notes()
+{
+    using namespace ptv;
+    std::vector<MidiPart> parts; std::string err;
+    auto read = [&](const std::vector<std::vector<MidiEv>> &t) { std::vector<uint8_t> f = test_midi(t); return read_midi(f.data(), f.size(), parts, err); };
+    CHECK(is_midi_name(L"C:\\a\\B.MID") && is_midi_name(L"x.midi") && !is_midi_name(L"C:\\x.mid\\y.wav") && !is_midi_name(L"mid"), "midi names");
+    // starts in bar 5; a long note, a chord, one a quarter step late, two in one step
+    CHECK(read({{}, {{16, true, 60, 100, 0}, {17, false, 60, 0, 0}, {18, true, 60, 50, 0}, {18, true, 67, 50, 0}, {18, true, 64, 50, 0}, {18.5, false, 60, 0, 0}, {18.5, false, 67, 0, 0},
+                     {18.5, false, 64, 0, 0}, {19.0625, true, 62, 100, 0}, {19.125, true, 63, 100, 0}, {19.25, false, 62, 0, 0}, {19.25, false, 63, 0, 0}}}), "midi: %s", err.c_str());
+    CHECK(parts.size() == 1 && parts[0].size() == 6 && parts[0][0].pitch == 60 && parts[0][0].end == 17, "%zu parts", parts.size());
+    Project p; p.instrument[3].active = true; p.instrument[3].volume = 60;
+    p.pat.track[1].step[5].note = 40; p.pat.track[0].step[5].note = 41;
+    p.pat.track[1].step[5].instrument = 3; p.pat.track[1].step[5].fx[0] = {ce::FX_VOLUME, 5};
+    MidiReport r = place_midi(parts, p, 1, 7);
+    const Step *s = p.pat.track[1].step;
+    CHECK(s[0].note == 48 && s[0].instrument == 3 && s[0].volume == -1 && s[0].micromove == -1, "first note %d instrument %d volume %d", s[0].note, s[0].instrument, s[0].volume);
+    CHECK(s[4].note == kNoteOff && s[5].note == kNoteEmpty && !s[5].fx[0].type, "note off %d, old step %d", s[4].note, s[5].note);
+    CHECK(s[8].note == 55 && s[8].volume == 30 && s[10].note == kNoteOff && r.chords == 2, "chord %d volume %d, %d left out", s[8].note, s[8].volume, r.chords);
+    CHECK(s[12].note == 50 && std::lround(ce::micromove_delay(s[12])*48) == 12 && r.close == 1 && s[13].note == kNoteEmpty, "late note %d by %.3f, %d close", s[12].note, ce::micromove_delay(s[12]), r.close);
+    CHECK(r.notes == 3 && r.tracks == 1 && !r.length && p.pat.length() == 32 && p.pat.track[0].step[5].note == 41 && p.pat.track[2].step[0].note == kNoteEmpty, "%d notes, %d tracks", r.notes, r.tracks);
+    // a MIDI track: channel by the instrument, velocity itself, note off also after short notes
+    r = place_midi(parts, p, 9, 18);
+    s = p.pat.track[9].step;
+    CHECK(s[0].instrument == 50 && s[0].volume == 79 && s[8].volume == 39 && s[13].note == kNoteOff, "midi track: %d volume %d %d, off %d", s[0].instrument, s[0].volume, s[8].volume, s[13].note);
+    // two parts, the second by its channel; longer than the pattern; too high; behind step 128
+    CHECK(read({{{0, true, 48, 90, 0}, {0, true, 50, 90, 1}, {10, false, 48, 0, 0}, {10, false, 50, 0, 1}, {11, true, 5, 90, 0}, {40, true, 60, 90, 0}}}) && parts.size() == 2, "channels: %zu", parts.size());
+    p = Project();
+    r = place_midi(parts, p, 6, 0);
+    CHECK(r.tracks == 2 && r.length == 48 && p.pat.length() == 48 && p.pat.track[15].length == 47 && p.pat.track[6].step[0].note == 36 && p.pat.track[7].step[0].note == 38, "%d tracks, %d steps", r.tracks, r.length);
+    CHECK(p.pat.track[6].step[40].note == kNoteOff && r.range == 1 && r.late == 1, "range %d late %d", r.range, r.late);
+    p.trackCount = 8;
+    CHECK(place_midi(parts, p, 7, 0).missing == 1, "no track left");
+    // damaged files: never beyond the end
+    std::vector<uint8_t> f = test_midi({{{0, true, 60, 90, 0}, {1, false, 60, 0, 0}, {2, true, 61, 90, 0}, {300, false, 61, 0, 0}}});
+    for (size_t n = 0; n < f.size(); ++n) { std::vector<uint8_t> cut(f.begin(), f.begin() + (std::ptrdiff_t)n); std::vector<MidiPart> x; read_midi(cut.data(), cut.size(), x, err); }
+    uint32_t random = 1;
+    for (int i = 0; i < 20000; ++i) {
+        std::vector<uint8_t> bad = f; std::vector<MidiPart> x;
+        for (int k = 0; k < 3; ++k) { random = random*1664525u + 1013904223u; bad[14 + (random >> 8)%(bad.size()-14)] = (uint8_t)(random >> 24); }
+        if (read_midi(bad.data(), bad.size(), x, err)) { Project q; place_midi(x, q, 0, 0); for (const Track &t : q.pat.track) if (t.length >= kMaxSteps) CHECK(false, "length %d", t.length); }
+    }
+    f[12] = 0xE7;
+    CHECK(!read_midi(f.data(), f.size(), parts, err) && strstr(err.c_str(), "SMPTE") && !read_midi(f.data(), 3, parts, err), "smpte: %s", err.c_str());
+}
+
 static void grp_import()
 {
+    midi_notes();
     using namespace ptv;
     namespace fs = std::filesystem;
     const std::wstring dir = from_utf8(g_out) + L"\\import_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount());
@@ -4504,6 +4690,71 @@ static void grp_import()
         save_bmp(child, 1520, 820, "mixdown.bmp");
     }
 
+    {   // MIDI files dragged onto a track
+        const Project before = project();
+        const std::vector<uint8_t> bytes = test_midi({{{0, true, 60, 100, 0}, {1, false, 60, 0, 0}, {2, true, 64, 100, 0}, {3, false, 64, 0, 0}}});
+        const std::wstring mid = put(L"riff.mid", bytes);
+        auto spot = [&](int track) { return POINT{ti->num_w + (track - ti->first_track)*ti->track_w + ti->track_w/2, ti->grid_top + ti->row_h*3}; };
+        auto check = [&](int track, const char *how) {
+            paint();
+            const Project p = project(); const Step *s = p.pat.track[track].step;
+            CHECK(s[0].note == 48 && s[4].note == kNoteOff && s[8].note == 52 && ti->cursor_track == track && ti->drop_track == -1, "%s: %d %d %d, cursor %d, '%s'", how, s[0].note, s[4].note, s[8].note, ti->cursor_track, ti->notice);
+            SendMessageW(child, WM_COMMAND, 0, 0);
+        };
+        paint();
+        CHECK(ti->screen == 0 && ti->vis_tracks > 4, "pattern shown: %d, %d tracks", ti->screen, ti->vis_tracks);
+        auto old_drop = [&](POINT at) {
+            const std::vector<uint8_t> d = drop_files({mid}, at);
+            HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, d.size()); memcpy(GlobalLock(h), d.data(), d.size()); GlobalUnlock(h);
+            SendMessageW(child, WM_DROPFILES, (WPARAM)h, 0);
+        };
+        old_drop(spot(2)); check(2, "WM_DROPFILES");
+        old_drop({2, ti->grid_top + 5});
+        CHECK(strstr(ti->notice, "on a track"), "beside the tracks: '%s'", ti->notice);
+        auto *target = (IDropTarget *)GetPropW(child, L"OleDropTargetInterface");
+        CHECK(target != nullptr, "no drop target");
+        auto ole_drop = [&](DragData &data, POINT at, bool shot) {
+            ClientToScreen(child, &at);
+            DWORD effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            target->DragEnter(&data, 0, {at.x, at.y}, &effect);
+            paint();
+            const int shown = ti->drop_track;
+            if (shot) save_bmp(child, 1520, 820, "midi_drag.bmp");
+            const DWORD over = effect; effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            if (over) target->Drop(&data, 0, {at.x, at.y}, &effect); else target->DragLeave();
+            return std::make_pair(over, shown);
+        };
+        if (target) {
+            DragData paths; auto d = drop_files({mid}, {}); paths.add(CF_HDROP, -1, d.data(), d.size());
+            auto got = ole_drop(paths, spot(3), true);
+            CHECK(got.first == DROPEFFECT_COPY && got.second == 3, "drag: effect %lu, track %d", got.first, got.second);
+            check(3, "path");
+            save_bmp(child, 1520, 820, "midi_dropped.bmp");
+            got = ole_drop(paths, {2, ti->grid_top + 5}, false);
+            CHECK(got.first == 0 && got.second == -1, "beside: effect %lu", got.first);
+            DragData content; FILEGROUPDESCRIPTORW g{}; g.cItems = 1; wcscpy(g.fgd[0].cFileName, L"clip.mid");
+            content.add(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW), -1, &g, sizeof g);
+            content.add(RegisterClipboardFormatW(CFSTR_FILECONTENTS), 0, bytes.data(), bytes.size());
+            ole_drop(content, spot(1), false); check(1, "content");
+            DragData own_format; own_format.add(RegisterClipboardFormatW(L"PTVST test MIDI"), -1, bytes.data(), bytes.size());
+            ole_drop(own_format, spot(4), false); check(4, "other format");
+            DragData nothing; nothing.add(CF_UNICODETEXT, -1, L"x", 4);
+            CHECK(ole_drop(nothing, spot(4), false).first == 0, "text taken");
+            // anything else goes on as before, after the drop
+            DragData other; d = drop_files({put(L"y.txt", {1})}, {}); other.add(CF_HDROP, -1, d.data(), d.size());
+            ole_drop(other, spot(1), false);
+            MSG m; while (PeekMessageW(&m, child, WM_APP, WM_APP + 100, PM_REMOVE)) DispatchMessageW(&m);
+            CHECK(strstr(ti->notice, "Not imported"), "other file: '%s'", ti->notice);
+        }
+        const int undos = target ? 4 : 1;
+        for (int i = 0; i < undos; ++i) {
+            click_rect(child, ti->mbar[1]); paint();
+            const int e = menu_entry(ti, "Undo");
+            if (e >= 0) click_rect(child, ti->menu_item[e]);
+            paint();
+        }
+        CHECK(project_image(project()) == project_image(before), "undo brings the pattern back");
+    }
     import("Pattern...", own + L"\\patterns\\pattern_01.mtp");
     { Project p = project(); CHECK(p.pattern == 3 && p.pat.track[0].step[0].note == 31 && p.pat.length() == 9 && p.patterns.size() == 3, "pattern file: %d, '%s'", p.pattern, ti->notice); }
     import("Instrument...", own + L"\\instruments\\instrument_01.mti");

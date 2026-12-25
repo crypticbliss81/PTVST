@@ -1055,7 +1055,7 @@ void AudioEngine::render(float *left, float *right, int frames, bool playing,
             vl *= v.roll_gain; vr *= v.roll_gain;
             if (i < 8) peaks[i] = std::max(peaks[i], std::max(std::abs(vl), std::abs(vr)));
             v.step_age += 1/rate; v.slide_time += 1/rate;
-            if (i > 0 && i < 8 && aux_l && aux_r && aux_l[i] && aux_r[i]) {
+            if (i < 8 && aux_l && aux_r && aux_l[i] && aux_r[i]) {
                 al[i] += vl; ar[i] += vr;
             } else { l += vl; r += vr; }
             dl += vl*v.delay_send; dr += vr*v.delay_send;
@@ -1089,11 +1089,11 @@ void AudioEngine::render(float *left, float *right, int frames, bool playing,
             } else preview = nullptr;
         }
         float ml = l, mr = r;
-        for (int i = 1; i < 8; ++i) { ml += al[i]; mr += ar[i]; }
+        for (int i = 0; i < 8; ++i) { ml += al[i]; mr += ar[i]; }
         master[0] = std::max(master[0], std::abs(ml)); master[1] = std::max(master[1], std::abs(mr));
         if (left) left[n] = l;
         if (right) right[n] = r;
-        if (aux_l && aux_r) for (int i = 1; i < 8; ++i) if (aux_l[i] && aux_r[i]) {
+        if (aux_l && aux_r) for (int i = 0; i < 8; ++i) if (aux_l[i] && aux_r[i]) {
             aux_l[i][n] = al[i]; aux_r[i][n] = ar[i];
         }
     }

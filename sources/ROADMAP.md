@@ -347,3 +347,30 @@ Die restlichen Tasten des Trackers sind im VST-Mode belegt wie in der CE:
 
 - **VST: Pfeiltasten gehen direkt nach dem Einfügen**, auch wenn die DAW eigene Bedienelemente um PTVST legt (z. B. Studio One). PTVST holt sich den Tastaturfokus in der ersten Sekunde nach dem Öffnen und wenn die DAW ihn meldet, danach nicht mehr. Textfelder der DAW behalten ihre Tasten. Nach einem Klick außerhalb: einmal in PTVST klicken.
 - Die Leertaste steuert dann ebenfalls PTVST, nicht die DAW.
+
+## Stand 0.38.0 (25.12.2026)
+
+- **VST: jede der 8 Sample-Spuren hat einen eigenen Stereo-Ausgang.** Neu ist der Ausgang für Track 1, bisher lag er immer auf Main. Reihenfolge der Busse: Main, Track 2 bis 8, Track 1. Track 1 steht hinten, damit das Routing in gespeicherten DAW-Projekten stimmt.
+- Die Ausgänge schaltet man in der DAW ein. Nicht aktivierte Spuren, Delay, Reverb, Vorhören und live gespielte Noten liegen auf Main.
+- Technik: `bus_track` in `plugin.cpp`, der Test in der Gruppe `audio` prüft jede Spur einzeln, alle zusammen und keine. In einer echten DAW noch nicht geprüft. BlissDaw aktiviert und spielt nur den ersten Ausgang (`vst3host.c`).
+
+## Stand 0.38.1 (25.12.2026)
+
+- **VST: Studio One bietet die Zusatzausgänge jetzt an.** Vom Nutzer in Studio One 6 bestätigt (25.12.2026, mit 0.39.1). Studio One nimmt keine Ausgänge vom Typ `kAux`, deshalb melden sich alle Busse als `kMain`. Ab Werk ist weiter nur Main aktiv.
+- `install_windows.ps1` entfernt `PTVST_<version>.vst3` aus dem installierten Bundle. Im Bundle muss die Datei `PTVST.vst3` heißen.
+
+## Stand 0.39.0 (25.12.2026)
+
+- **MIDI-Dateien auf eine Spur ziehen** (`.mid`, `.midi`, `.smf`), auch über FILE > Import > All files (dann auf die Spur des Cursors). Die Spur unter der Maus bekommt einen gelben Rahmen.
+- Die Spur wird ab Step 1 ersetzt, ein zu kurzes Pattern wird länger (bis 128 Steps). Leere Takte (4/4) am Anfang fallen weg. Rückgängig mit einem Schritt.
+- Eine Spur spielt eine Note zugleich: bei Akkorden bleibt die höchste, bei zwei Noten in einem Step die erste. Verschiebungen im Step werden Micro-move, Lautstärken Volume. Was fehlt, steht in der Statuszeile.
+- Mehrere Dateien, MIDI-Spuren oder Kanäle gehen auf die Spuren rechts daneben.
+- Note-Off am Notenende. Auf Sample-Spuren nicht bei Noten bis zu einem Step, damit Drums ausklingen.
+- Technik: `midi_import.*` (lesen, platzieren), `drop_target.*` (OLE, auch Dateien ohne Pfad). Das Log nennt unter `[drop] offered` die Formate, die die DAW anbietet. Ziehen direkt aus Studio One noch nicht geprüft. Test in der Gruppe `import`.
+
+## Stand 0.39.1 (25.12.2026)
+
+- **VST: F1 bis F9 wählen die Seiten von PTVST**, solange der Tastaturfokus im Editor ist, auch wenn die DAW sie sonst selbst nimmt (Studio One: F1 = Hilfe). Mit Strg, Umschalt oder Alt bleiben sie bei der DAW. Technik: Tastatur-Hooks des Fenster-Threads (`hook_keys` in `editor.cpp`), nicht in der EXE.
+- Studio One gibt Clips aus dem Arrangement nicht an Plugin-Fenster weiter (kein `DragEnter`, obwohl das Fenster angemeldet ist). Umweg: Clip als `.mid` in einen Ordner ziehen, von dort aus dem Explorer nach PTVST.
+- Das Log nennt unter `[bus]`, welche Ausgänge die DAW abfragt und einschaltet.
+- Vom Nutzer in Studio One 6 bestätigt (25.12.2026): F1 und die einzelnen Ausgänge. Die Ausgänge klappen im Mischpult unter Instr. mit einem Klick auf den Namen des Instruments auf.

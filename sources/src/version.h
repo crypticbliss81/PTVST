@@ -3,5 +3,5 @@
 
 #define PTVST_NAME "PTVST"
 #define PTVST_VENDOR "Cryptic Bliss"
-#define PTVST_VERSION "0.37.1"
+#define PTVST_VERSION "0.39.1"
 #define PTVST_SDK "VST 3.8.0"

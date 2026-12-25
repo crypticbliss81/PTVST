@@ -160,6 +160,7 @@ public:
     double position() const { return position_; }
     bool stopped() const { return stopped_; }
     std::atomic<int> only_track{-1};           // Preview Track of the song screen: only this one is heard
+    // aux_l, aux_r: own outputs of the 8 tracks, null = that track plays on left and right.
     void render(float *left, float *right, int frames, bool playing,
                 double ppq, double tempo, double rate, int song,
                 float **aux_l = nullptr, float **aux_r = nullptr, MidiSink midi = nullptr, void *ctx = nullptr);

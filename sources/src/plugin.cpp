@@ -48,7 +48,8 @@ struct Plugin {
     bool active = false;
     bool processing = false;
     bool linked = false;        // holds the Tracker link (tracker_link.h)
-    std::atomic<unsigned> audio_outputs{1};
+    std::atomic<int> bus_calls{0};             // how often the host asked about buses, the first ones are logged
+    std::atomic<unsigned> audio_outputs{1};    // active buses, bit = bus index
 };
 
 static Plugin *self_of(void *t) { return ((Face *)t)->self; }
@@ -142,13 +143,18 @@ static tres CALL c_terminate(void *t)
 }
 static tres CALL c_controller_cid(void *t, Steinberg_TUID) { (void)t; return FALSE_; }
 static tres CALL c_iomode(void *t, Steinberg_Vst_IoMode) { (void)t; return OK; }
+static bool log_bus(Plugin *p) { return p->bus_calls.fetch_add(1) < 60; }      // what a host makes of the outputs shows only here
+// Audio outputs: Main, Track 2 to 8, Track 1. Track 1 came later and sits at the end, so that the routing of
+// saved DAW projects stays right.
+constexpr int kAudioOutputs = 9;
+static int bus_track(int bus) { return bus == 8 ? 0 : bus; }   // the track (from 0) of an extra output
 static Steinberg_int32 CALL c_bus_count(void *t, Steinberg_Vst_MediaType type, Steinberg_Vst_BusDirection dir)
 {
     (void)t;
     (void)dir;
     if (type == Steinberg_Vst_MediaTypes_kEvent) return 1;
     if (type == Steinberg_Vst_MediaTypes_kAudio)
-        return dir == Steinberg_Vst_BusDirections_kOutput ? 8 : 1;
+        return dir == Steinberg_Vst_BusDirections_kOutput ? kAudioOutputs : 1;
     return 0;
 }
 static void set_name(Steinberg_Vst_String128 dst, const char *s)
@@ -164,14 +170,15 @@ static tres CALL c_bus_info(void *t, Steinberg_Vst_MediaType type, Steinberg_Vst
     memset(b, 0, sizeof *b);
     b->mediaType = type;
     b->direction = dir;
-    b->busType = index == 0 ? Steinberg_Vst_BusTypes_kMain : Steinberg_Vst_BusTypes_kAux;
+    b->busType = Steinberg_Vst_BusTypes_kMain;   // all of them: Studio One does not offer outputs of type kAux
     b->flags = index == 0 ? Steinberg_Vst_BusInfo_BusFlags_kDefaultActive : 0;
     if (type == Steinberg_Vst_MediaTypes_kAudio) {
         b->channelCount = 2;
         char name[32];
         if (dir == Steinberg_Vst_BusDirections_kInput) set_name(b->name, "Record input");
         else if (!index) set_name(b->name, "Main");
-        else { snprintf(name, sizeof name, "Track %d", index+1); set_name(b->name, name); }
+        else { snprintf(name, sizeof name, "Track %d", bus_track(index)+1); set_name(b->name, name); }
+        if (log_bus(self_of(t))) logf("bus", "instance %d: host reads audio %s %d", self_of(t)->inst.id, dir == Steinberg_Vst_BusDirections_kInput ? "input" : "output", index);
     } else {
         b->channelCount = 16;
         set_name(b->name, dir == Steinberg_Vst_BusDirections_kInput ? "MIDI In" : "MIDI Out");
@@ -182,7 +189,9 @@ static tres CALL c_routing(void *t, Steinberg_Vst_RoutingInfo *, Steinberg_Vst_R
 static tres CALL c_activate_bus(void *t, Steinberg_Vst_MediaType type, Steinberg_Vst_BusDirection dir,
                                 Steinberg_int32 index, Steinberg_TBool state)
 {
-    if (type == Steinberg_Vst_MediaTypes_kAudio && dir == Steinberg_Vst_BusDirections_kOutput && index >= 0 && index < 8) {
+    if (type == Steinberg_Vst_MediaTypes_kAudio && log_bus(self_of(t)))
+        logf("bus", "instance %d: host switches audio %s %d %s", self_of(t)->inst.id, dir == Steinberg_Vst_BusDirections_kInput ? "input" : "output", index, state ? "on" : "off");
+    if (type == Steinberg_Vst_MediaTypes_kAudio && dir == Steinberg_Vst_BusDirections_kOutput && index >= 0 && index < kAudioOutputs) {
         if (state) self_of(t)->audio_outputs.fetch_or(1u << index);
         else self_of(t)->audio_outputs.fetch_and(~(1u << index));
     }
@@ -244,9 +253,9 @@ static Steinberg_uint32 CALL a_release(void *t) { return plugin_release(self_of(
 static tres CALL a_set_arr(void *t, Steinberg_Vst_SpeakerArrangement *in, Steinberg_int32 nin,
                            Steinberg_Vst_SpeakerArrangement *out, Steinberg_int32 nout)
 {
-    (void)t;
+    if (log_bus(self_of(t))) logf("bus", "instance %d: host sets %d inputs, %d outputs", self_of(t)->inst.id, nin, nout);
     if ((nin != 0 && (nin != 1 || !in || in[0] != Steinberg_Vst_SpeakerArr_kStereo)) ||
-        nout < 1 || nout > 8 || !out) return FALSE_;
+        nout < 1 || nout > kAudioOutputs || !out) return FALSE_;
     for (int i = 0; i < nout; ++i) if (out[i] != Steinberg_Vst_SpeakerArr_kStereo) return FALSE_;
     return OK;
 }
@@ -254,7 +263,7 @@ static tres CALL a_get_arr(void *t, Steinberg_Vst_BusDirection dir, Steinberg_in
 {
     (void)t;
     if (!a || index < 0 || (dir != Steinberg_Vst_BusDirections_kOutput && dir != Steinberg_Vst_BusDirections_kInput) ||
-        index >= (dir == Steinberg_Vst_BusDirections_kOutput ? 8 : 1)) return FALSE_;
+        index >= (dir == Steinberg_Vst_BusDirections_kOutput ? kAudioOutputs : 1)) return FALSE_;
     *a = Steinberg_Vst_SpeakerArr_kStereo;
     return OK;
 }
@@ -351,20 +360,21 @@ static tres CALL a_process(void *t, Steinberg_Vst_ProcessData *d)
 
     // Auxiliary buses are optional. Unrouted tracks remain on Main.
     float *left = nullptr, *right = nullptr;
-    float *aux_l[8]{}, *aux_r[8]{};
+    float *aux_l[8]{}, *aux_r[8]{};            // by track
     unsigned outputs = p->audio_outputs.load();
     for (int b = 0; b < d->numOutputs; b++) {
         Steinberg_Vst_AudioBusBuffers &bus = d->outputs[b];
+        const int track = b > 0 && b < kAudioOutputs ? bus_track(b) : -1;
         for (int ch = 0; ch < bus.numChannels; ch++) {
             float *o = bus.Steinberg_Vst_AudioBusBuffers_channelBuffers32 ? bus.Steinberg_Vst_AudioBusBuffers_channelBuffers32[ch] : nullptr;
             if (b == 0 && ch == 0) left = o;
             else if (b == 0 && ch == 1) right = o;
-            else if (b > 0 && b < 8 && bus.numChannels == 2 && (outputs & (1u << b))) {
-                if (ch == 0) aux_l[b] = o;
-                if (ch == 1) aux_r[b] = o;
+            else if (track >= 0 && bus.numChannels == 2 && (outputs & (1u << b))) {
+                if (ch == 0) aux_l[track] = o;
+                if (ch == 1) aux_r[track] = o;
             } else if (o && d->numSamples > 0) memset(o, 0, sizeof(float) * (size_t)d->numSamples);
         }
-        bus.silenceFlags = b == 0 || (b < 8 && aux_l[b] && aux_r[b]) ? 0 :
+        bus.silenceFlags = b == 0 || (track >= 0 && aux_l[track] && aux_r[track]) ? 0 :
                            (bus.numChannels >= 64 ? ~0ull : ((1ull << bus.numChannels) - 1));
     }
     // Host MIDI events are applied at their sample offsets.
@@ -412,8 +422,8 @@ static tres CALL a_process(void *t, Steinberg_Vst_ProcessData *d)
         if (end <= at) return;
         double pos = position();
         float *l[8]{}, *r[8]{};
-        for (int b = 1; b < 8; ++b) {
-            if (aux_l[b] && aux_r[b]) { l[b] = aux_l[b]+at; r[b] = aux_r[b]+at; }
+        for (int i = 0; i < 8; ++i) {
+            if (aux_l[i] && aux_r[i]) { l[i] = aux_l[i]+at; r[i] = aux_r[i]+at; }
         }
         midi_context.base = at;
         p->inst.audio.render(left ? left+at : nullptr, right ? right+at : nullptr,

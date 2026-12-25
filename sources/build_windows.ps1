@@ -88,7 +88,7 @@ if ($Tests) {
     New-Item -ItemType Directory -Force (Split-Path $th) | Out-Null
     # links the objects compiled above (same flags)
     $tsrc = @(Join-Path $src 'tests\host_test.cpp')
-    foreach ($n in 'model', 'ce_format', 'project_io', 'tracker_link', 'screens', 'song_screen', 'project_export', 'module_import', 'recorder', 'sample_edit', 'audio_engine', 'app_asio_host') { $tsrc += Join-Path $obj ($n + '.o') }
+    foreach ($n in 'model', 'ce_format', 'project_io', 'tracker_link', 'screens', 'song_screen', 'project_export', 'module_import', 'midi_import', 'recorder', 'sample_edit', 'audio_engine', 'app_asio_host') { $tsrc += Join-Path $obj ($n + '.o') }
     $out = & $cxx @flags -static @tsrc -o $th -luser32 -lgdi32 -lole32 -lshell32 -luuid -lwinmm 2>&1 | Out-String
     if ($out.Trim()) { Write-Host $out.Trim() }
     if ($LASTEXITCODE -ne 0) { Write-Host 'TEST BUILD FAILED' -ForegroundColor Red; exit 1 }
